@@ -1,0 +1,39 @@
+#[macro_export]
+macro_rules! run_command {
+($runtime:expr, $($arg:expr),+ $(,)?) => {{
+        let mut cmd = std::process::Command::new($runtime);
+
+        cmd.args([$($arg),+])
+            .stderr(std::process::Stdio::inherit());
+
+        let command = std::iter::once(cmd.get_program())
+            .chain(cmd.get_args())
+            .map(|arg| shell_escape::escape(arg.to_string_lossy()))
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        debug!("Running command: {}", command);
+
+        cmd.output()
+    }};
+}
+
+#[macro_export]
+macro_rules! spawn_command {
+($runtime:expr, $($arg:expr),+ $(,)?) => {{
+        let mut cmd = std::process::Command::new($runtime);
+
+        cmd.args([$($arg),+])
+            .stderr(std::process::Stdio::inherit()).stdout(Stdio::piped());
+
+        let command = std::iter::once(cmd.get_program())
+            .chain(cmd.get_args())
+            .map(|arg| shell_escape::escape(arg.to_string_lossy()))
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        debug!("Running command: {}", command);
+
+        cmd.spawn()
+    }};
+}

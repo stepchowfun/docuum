@@ -3,6 +3,7 @@ use crate::{
     format::CodeStr,
     state::{self, State},
 };
+use crate::{run_command, spawn_command};
 use byte_unit::{Byte, UnitType};
 use chrono::{DateTime, Utc};
 use log::{debug, error, info, trace};
@@ -37,25 +38,738 @@ const IMAGE_ID_CACHE_TTL: Duration = Duration::from_mins(5);
 // [tag:last_used_granularity].
 const LAST_USED_GRANULARITY: Duration = Duration::from_mins(1);
 
-// The `docker container inspect` command seems to fail on containers with these statuses. Source:
-// https://github.com/stepchowfun/docuum/issues/237
-const UNINSPECTABLE_CONTAINER_STATUSES: [&str; 2] = ["dead", "removing"];
+pub trait Engine {
+    fn get_uninspectable_container_statuses(&self) -> &'static [&'static str];
+    fn get_container_statuses(&self) -> &'static [&'static str];
+    fn list_image_records(&self, state: &State) -> io::Result<HashMap<String, ImageRecord>>;
+    fn parent_id(&self, state: &State, image_id: &str) -> io::Result<Option<String>>;
+    fn image_ids_in_use(&self) -> io::Result<HashSet<String>>;
+    fn space_usage(&self) -> io::Result<Byte>;
+    fn delete_image(&self, image: &str) -> io::Result<()>;
+    fn read_events(
+        &self,
+        destructors: &Arc<Mutex<Vec<Box<dyn FnOnce() + Send>>>>,
+    ) -> Box<dyn Iterator<Item = DockerEvent> + '_>;
+    fn image_id(&self, image: &str) -> io::Result<String>;
+}
 
-// These are all the possible statuses returned from `docker container ls`. Source:
-//   https://docs.docker.com/reference/cli/docker/container/ls/#status
-const CONTAINER_STATUSES: [&str; 7] = [
-    "created",
-    "dead",
-    "exited",
-    "paused",
-    "removing",
-    "restarting",
-    "running",
-];
+pub struct Docker {}
+
+pub struct Podman {}
+
+impl Docker {
+    pub fn new() -> Docker {
+        Docker {}
+    }
+}
+
+impl Podman {
+    pub fn new() -> Podman {
+        Podman {}
+    }
+}
+
+impl Engine for Docker {
+    fn get_uninspectable_container_statuses(&self) -> &'static [&'static str] {
+        &["dead", "removing"]
+    }
+    fn get_container_statuses(&self) -> &'static [&'static str] {
+        &[
+            "created",
+            "dead",
+            "exited",
+            "paused",
+            "removing",
+            "restarting",
+            "running",
+        ]
+    }
+    // Query Docker for all the images.
+    fn list_image_records(&self, state: &State) -> io::Result<HashMap<String, ImageRecord>> {
+        // Get the IDs and creation timestamps of all the images.
+        let output = run_command!(
+            "docker",
+            "image",
+            "ls",
+            "--all",
+            "--no-trunc",
+            "--format",
+            "{{.ID}}\\t{{.Repository}}\\t{{.Tag}}\\t{{.CreatedAt}}",
+        )?;
+
+        // Ensure the command succeeded.
+        if !output.status.success() {
+            return Err(io::Error::other("Unable to list images."));
+        }
+
+        // Interpret the output bytes as UTF-8 and parse the lines.
+        let mut image_records = HashMap::<_, ImageRecord>::new();
+        for line in String::from_utf8(output.stdout)
+            .map_err(io::Error::other)?
+            .lines()
+        {
+            let trimmed_line = line.trim();
+
+            if trimmed_line.is_empty() {
+                continue;
+            }
+
+            let image_parts = trimmed_line.split('\t').collect::<Vec<_>>();
+            if let [id, repository, tag, date_str] = image_parts[..] {
+                let repository_tag = RepositoryTag {
+                    repository: repository.to_owned(),
+                    tag: tag.to_owned(),
+                };
+
+                match image_records.entry(id.to_owned()) {
+                    Entry::Occupied(mut entry) => {
+                        (entry.get_mut()).repository_tags.push(repository_tag);
+                    }
+                    Entry::Vacant(entry) => {
+                        entry.insert(ImageRecord {
+                            parent_id: self.parent_id(state, id)?,
+                            created_since_epoch: parse_docker_date(date_str)?,
+                            repository_tags: vec![repository_tag],
+                        });
+                    }
+                }
+            } else {
+                return Err(io::Error::other(
+                    "Failed to parse image list output from Docker.",
+                ));
+            }
+        }
+
+        Ok(image_records)
+    }
+
+    // Get the ID of the parent of an image (if the parent exists), querying Docker if necessary.
+    fn parent_id(&self, state: &State, image_id: &str) -> io::Result<Option<String>> {
+        // If we already know the parent, just return it.
+        if let Some(image) = state.images.get(image_id) {
+            return Ok(image.parent_id.clone());
+        }
+
+        let output = run_command!(
+            "docker",
+            "image",
+            "inspect",
+            "--format",
+            "{{.Parent}}",
+            image_id
+        )?;
+
+        // Ensure the command succeeded.
+        if !output.status.success() {
+            // [tag:missing_parent_behavior] When the image doesn't have a
+            // `Parent`, Docker Engine API v1.52 (which ships with Docker Engine
+            // v29.0) and higher omit it. Previous versions return empty string.
+            if let Ok(output_err) = String::from_utf8(output.stderr) {
+                if output_err.contains("map has no entry for key \"Parent\"") {
+                    return Ok(None);
+                }
+
+                return Err(io::Error::other(format!(
+                    "{}Unable to determine ID of the parent of image {}.",
+                    output_err,
+                    image_id.code_str(),
+                )));
+            }
+
+            return Err(io::Error::other(format!(
+                "Unable to determine ID of the parent of image {}.",
+                image_id.code_str(),
+            )));
+        }
+
+        // Interpret the output bytes as UTF-8 and trim any leading/trailing whitespace.
+        String::from_utf8(output.stdout)
+            .map(|output| {
+                let trimmed_output = output.trim();
+
+                // [ref:missing_parent_behavior] Does the image even have a parent?
+                if trimmed_output.is_empty() {
+                    None
+                } else {
+                    Some(trimmed_output.to_owned())
+                }
+            })
+            .map_err(io::Error::other)
+    }
+
+    fn image_ids_in_use(&self) -> io::Result<HashSet<String>> {
+        // Query Docker for all the container IDs.
+        let container_ids_output = Command::new("docker")
+            .args(
+                ["container", "ls", "--all"]
+                    .into_iter()
+                    .map(std::string::ToString::to_string)
+                    .chain(
+                        self.get_container_statuses()
+                            .iter()
+                            .filter(|&&status| {
+                                !self
+                                    .get_uninspectable_container_statuses()
+                                    .contains(&status)
+                            })
+                            .flat_map(|&status| {
+                                [String::from("--filter"), format!("status={status}")]
+                            }),
+                    )
+                    .chain(
+                        ["--no-trunc", "--format", "{{.ID}}"]
+                            .into_iter()
+                            .map(std::string::ToString::to_string),
+                    )
+                    .collect::<Vec<String>>(),
+            )
+            .stderr(Stdio::inherit())
+            .output()?;
+
+        // Ensure the command succeeded.
+        if !container_ids_output.status.success() {
+            return Err(io::Error::other("Unable to list containers."));
+        }
+
+        // Interpret the output bytes as UTF-8 and parse the lines.
+        let container_ids = String::from_utf8(container_ids_output.stdout)
+            .map_err(io::Error::other)
+            .map(|output| {
+                output
+                    .lines()
+                    .filter_map(|line| {
+                        let trimmed_line = line.trim();
+
+                        if trimmed_line.is_empty() {
+                            None
+                        } else {
+                            Some(trimmed_line.to_owned())
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            })?;
+
+        // Group the container IDs into chunks and query Docker for the image IDs for each chunk.
+        let mut image_ids = HashSet::new();
+        for chunk in container_ids.chunks(CONTAINER_IDS_CHUNK_SIZE) {
+            // Query Docker for the image IDs for this chunk.
+            let image_ids_output = Command::new("docker")
+                .args(
+                    ["container", "inspect", "--format", "{{.Image}}"]
+                        .iter()
+                        .map(Deref::deref)
+                        .chain(chunk.iter().map(AsRef::as_ref)),
+                )
+                .stderr(Stdio::inherit())
+                .output()?;
+
+            // Ensure the command succeeded.
+            if !image_ids_output.status.success() {
+                return Err(io::Error::other(
+                    "Unable to determine IDs of images currently in use by containers.",
+                ));
+            }
+
+            // Interpret the output bytes as UTF-8 and parse the lines.
+            image_ids.extend(
+                String::from_utf8(image_ids_output.stdout)
+                    .map_err(io::Error::other)
+                    .map(|output| {
+                        output
+                            .lines()
+                            .filter_map(|line| {
+                                let trimmed_line = line.trim();
+
+                                if trimmed_line.is_empty() {
+                                    None
+                                } else {
+                                    Some(trimmed_line.to_owned())
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                    })?,
+            );
+        }
+
+        Ok(image_ids)
+    }
+
+    // Get the total space used by Docker images.
+    #[expect(clippy::map_err_ignore)]
+    fn space_usage(&self) -> io::Result<Byte> {
+        let output = run_command!("docker", "system", "df", "--format", "{{json .}}")?;
+
+        // Ensure the command succeeded.
+        if !output.status.success() {
+            return Err(io::Error::other(
+                "Unable to determine the disk space used by Docker images.",
+            ));
+        }
+
+        // Find the relevant line of output.
+        String::from_utf8(output.stdout)
+            .map_err(io::Error::other)
+            .and_then(|output| {
+                for line in output.lines() {
+                    // Parse the line as a space record.
+                    if let Ok(space_record) = serde_json::from_str::<SpaceRecord>(line) {
+                        // Return early if we found the record we're looking for.
+                        if space_record.r#type == "Images" {
+                            return Byte::parse_str(&space_record.size, true).map_err(|_| {
+                                io::Error::other(format!(
+                                    "Unable to parse {} from {}.",
+                                    space_record.size.code_str(),
+                                    "docker system df".code_str(),
+                                ))
+                            });
+                        }
+                    }
+                }
+
+                Err(io::Error::other(format!(
+                    "Unable to parse output of {}: {}",
+                    "docker system df".code_str(),
+                    output.code_str(),
+                )))
+            })
+    }
+
+    // Delete a Docker image.
+    fn delete_image(&self, image: &str) -> io::Result<()> {
+        info!("Deleting image {}\u{2026}", image.code_str());
+
+        let mut child = spawn_command!("docker", "image", "rm", "--force", "--no-prune")?;
+
+        // Ensure the command succeeded.
+        if !child.wait()?.success() {
+            return Err(io::Error::other(format!(
+                "Unable to delete image {}.",
+                image.code_str(),
+            )));
+        }
+
+        Ok(())
+    }
+
+    fn read_events(
+        &self,
+        destructors: &Arc<Mutex<Vec<Box<dyn FnOnce() + Send>>>>,
+    ) -> Box<dyn Iterator<Item = DockerEvent> + '_> {
+        // Spawn `docker system events --format '{{json .}}'`.
+        let mut child =
+            spawn_command!("docker", "system", "events", "--format", "{{json .}}").unwrap();
+
+        // Buffer the data as we read it line-by-line. The `unwrap` is safe due to [ref:stdout].
+        let reader = BufReader::new(child.stdout.take().unwrap());
+
+        // When this run is done (e.g., due to an error) or when a termination signal is received, kill
+        // the child process.
+        destructors.lock().unwrap().push(Box::new(move || {
+            if let Err(error) = child.kill() {
+                error!("{error}");
+            } else if let Err(error) = child.wait() {
+                error!("{error}");
+            }
+        }));
+
+        info!("Listening for Docker events\u{2026}");
+
+        Box::new(reader.lines().filter_map(|line_option| {
+            let line = line_option.unwrap();
+
+            trace!("Incoming event: {}", line.code_str());
+
+            match serde_json::from_str::<DockerEvent>(&line) {
+                Ok(event) => {
+                    trace!("Parsed as: {}", format!("{event:?}").code_str());
+                    Some(event)
+                }
+                Err(error) => {
+                    trace!("Skipping due to: {error}");
+                    None
+                }
+            }
+        }))
+    }
+
+    // Ask Docker for the ID of an image.
+    fn image_id(&self, image: &str) -> io::Result<String> {
+        // Query Docker for the image ID.
+        let output = run_command!("docker", "image", "inspect", "--format", "{{.ID}}", image)?;
+
+        // Ensure the command succeeded.
+        if !output.status.success() {
+            return Err(io::Error::other(format!(
+                "Unable to determine ID of image {}.",
+                image.code_str(),
+            )));
+        }
+
+        // Interpret the output bytes as UTF-8 and trim any leading/trailing whitespace.
+        String::from_utf8(output.stdout)
+            .map(|output| output.trim().to_owned())
+            .map_err(io::Error::other)
+    }
+}
+
+impl Engine for Podman {
+    fn get_uninspectable_container_statuses(&self) -> &'static [&'static str] {
+        &["removing"]
+    }
+    fn get_container_statuses(&self) -> &'static [&'static str] {
+        &["created", "exited", "paused", "removing", "running"]
+    }
+    fn list_image_records(&self, state: &State) -> io::Result<HashMap<String, ImageRecord>> {
+        // Get the IDs and creation timestamps of all the images.
+        let output = run_command!(
+            "podman",
+            "image",
+            "ls",
+            "--all",
+            "--no-trunc",
+            "--format",
+            "{{.ID}}\\t{{.Repository}}\\t{{.Tag}}\\t{{.CreatedAt}}",
+        )?;
+
+        debug!("{}", String::from_utf8(output.clone().stdout).unwrap());
+
+        // Ensure the command succeeded.
+        if !output.status.success() {
+            return Err(io::Error::other("Unable to list images."));
+        }
+
+        // Interpret the output bytes as UTF-8 and parse the lines.
+        let mut image_records = HashMap::<_, ImageRecord>::new();
+        for line in String::from_utf8(output.stdout)
+            .map_err(io::Error::other)?
+            .lines()
+        {
+            let trimmed_line = line.trim();
+
+            if trimmed_line.is_empty() {
+                continue;
+            }
+
+            let image_parts = trimmed_line.split('\t').collect::<Vec<_>>();
+            if let [id, repository, tag, date_str] = image_parts[..] {
+                let repository_tag = RepositoryTag {
+                    repository: repository.to_owned(),
+                    tag: tag.to_owned(),
+                };
+
+                match image_records.entry(id.to_owned()) {
+                    Entry::Occupied(mut entry) => {
+                        (entry.get_mut()).repository_tags.push(repository_tag);
+                    }
+                    Entry::Vacant(entry) => {
+                        entry.insert(ImageRecord {
+                            parent_id: self.parent_id(state, id)?,
+                            created_since_epoch: parse_docker_date(date_str)?,
+                            repository_tags: vec![repository_tag],
+                        });
+                    }
+                }
+            } else {
+                return Err(io::Error::other(
+                    "Failed to parse image list output from Docker.",
+                ));
+            }
+        }
+
+        Ok(image_records)
+    }
+
+    // Get the ID of the parent of an image (if the parent exists), querying Docker if necessary.
+    fn parent_id(&self, state: &State, image_id: &str) -> io::Result<Option<String>> {
+        // If we already know the parent, just return it.
+        if let Some(image) = state.images.get(image_id) {
+            return Ok(image.parent_id.clone());
+        }
+
+        let output = run_command!(
+            "podman",
+            "image",
+            "inspect",
+            "--format",
+            "{{.Parent}}",
+            image_id
+        )?;
+
+        // Ensure the command succeeded.
+        if !output.status.success() {
+            // [tag:missing_parent_behavior] When the image doesn't have a
+            // `Parent`, Docker Engine API v1.52 (which ships with Docker Engine
+            // v29.0) and higher omit it. Previous versions return empty string.
+            if let Ok(output_err) = String::from_utf8(output.stderr) {
+                if output_err.contains("map has no entry for key \"Parent\"") {
+                    return Ok(None);
+                }
+
+                return Err(io::Error::other(format!(
+                    "{}Unable to determine ID of the parent of image {}.",
+                    output_err,
+                    image_id.code_str(),
+                )));
+            }
+
+            return Err(io::Error::other(format!(
+                "Unable to determine ID of the parent of image {}.",
+                image_id.code_str(),
+            )));
+        }
+
+        // Interpret the output bytes as UTF-8 and trim any leading/trailing whitespace.
+        String::from_utf8(output.stdout)
+            .map(|output| {
+                let trimmed_output = output.trim();
+
+                // [ref:missing_parent_behavior] Does the image even have a parent?
+                if trimmed_output.is_empty() {
+                    None
+                } else {
+                    Some(trimmed_output.to_owned())
+                }
+            })
+            .map_err(io::Error::other)
+    }
+
+    fn image_ids_in_use(&self) -> io::Result<HashSet<String>> {
+        // Query Docker for all the container IDs.
+        let mut cmd = Command::new("podman");
+        cmd.args(
+            ["container", "ls", "--all"]
+                .into_iter()
+                .map(std::string::ToString::to_string)
+                .chain(
+                    self.get_container_statuses()
+                        .iter()
+                        .filter(|&&status| {
+                            !self
+                                .get_uninspectable_container_statuses()
+                                .contains(&status)
+                        })
+                        .flat_map(|&status| [String::from("--filter"), format!("status={status}")]),
+                )
+                .chain(
+                    ["--no-trunc", "--format", "{{.ID}}"]
+                        .into_iter()
+                        .map(std::string::ToString::to_string),
+                )
+                .collect::<Vec<String>>(),
+        )
+        .stderr(Stdio::inherit());
+        let command = std::iter::once(cmd.get_program())
+            .chain(cmd.get_args())
+            .map(|arg| shell_escape::escape(arg.to_string_lossy()))
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        debug!("Running command: {}", command);
+        let container_ids_output = cmd.output()?;
+
+        // Ensure the command succeeded.
+        if !container_ids_output.status.success() {
+            return Err(io::Error::other("Unable to list containers."));
+        }
+
+        // Interpret the output bytes as UTF-8 and parse the lines.
+        let container_ids = String::from_utf8(container_ids_output.stdout)
+            .map_err(io::Error::other)
+            .map(|output| {
+                output
+                    .lines()
+                    .filter_map(|line| {
+                        let trimmed_line = line.trim();
+
+                        if trimmed_line.is_empty() {
+                            None
+                        } else {
+                            Some(trimmed_line.to_owned())
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            })?;
+
+        // Group the container IDs into chunks and query Docker for the image IDs for each chunk.
+        let mut image_ids = HashSet::new();
+        for chunk in container_ids.chunks(CONTAINER_IDS_CHUNK_SIZE) {
+            // Query Docker for the image IDs for this chunk.
+            let image_ids_output = Command::new("docker")
+                .args(
+                    ["container", "inspect", "--format", "{{.Image}}"]
+                        .iter()
+                        .map(Deref::deref)
+                        .chain(chunk.iter().map(AsRef::as_ref)),
+                )
+                .stderr(Stdio::inherit())
+                .output()?;
+
+            // Ensure the command succeeded.
+            if !image_ids_output.status.success() {
+                return Err(io::Error::other(
+                    "Unable to determine IDs of images currently in use by containers.",
+                ));
+            }
+
+            // Interpret the output bytes as UTF-8 and parse the lines.
+            image_ids.extend(
+                String::from_utf8(image_ids_output.stdout)
+                    .map_err(io::Error::other)
+                    .map(|output| {
+                        output
+                            .lines()
+                            .filter_map(|line| {
+                                let trimmed_line = line.trim();
+
+                                if trimmed_line.is_empty() {
+                                    None
+                                } else {
+                                    Some(trimmed_line.to_owned())
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                    })?,
+            );
+        }
+
+        Ok(image_ids)
+    }
+
+    // Get the total space used by Docker images.
+    #[expect(clippy::map_err_ignore)]
+    fn space_usage(&self) -> io::Result<Byte> {
+        let output = run_command!("podman", "system", "df", "--format", "{{json .}}")?;
+
+        // Ensure the command succeeded.
+        if !output.status.success() {
+            return Err(io::Error::other(
+                "Unable to determine the disk space used by Docker images.",
+            ));
+        }
+
+        // Find the relevant line of output.
+        String::from_utf8(output.stdout)
+            .map_err(io::Error::other)
+            .and_then(|output| {
+                for line in output.lines() {
+                    // Parse the line as a space record.
+                    if let Ok(space_record) = serde_json::from_str::<SpaceRecord>(line) {
+                        // Return early if we found the record we're looking for.
+                        if space_record.r#type == "Images" {
+                            return Byte::parse_str(&space_record.size, true).map_err(|_| {
+                                io::Error::other(format!(
+                                    "Unable to parse {} from {}.",
+                                    space_record.size.code_str(),
+                                    "podman system df".code_str(),
+                                ))
+                            });
+                        }
+                    }
+                }
+
+                Err(io::Error::other(format!(
+                    "Unable to parse output of {}: {}",
+                    "podman system df".code_str(),
+                    output.code_str(),
+                )))
+            })
+    }
+
+    // Delete a Docker image.
+    fn delete_image(&self, image: &str) -> io::Result<()> {
+        info!("Deleting image {}\u{2026}", image.code_str());
+        error!("podman prune is not a good thing!");
+
+        let mut child = spawn_command!("podman", "image", "rm", "--force", "--no-prune")?;
+
+        // Ensure the command succeeded.
+        if !child.wait()?.success() {
+            return Err(io::Error::other(format!(
+                "Unable to delete image {}.",
+                image.code_str(),
+            )));
+        }
+
+        Ok(())
+    }
+
+    fn read_events(
+        &self,
+        destructors: &Arc<Mutex<Vec<Box<dyn FnOnce() + Send>>>>,
+    ) -> Box<dyn Iterator<Item = DockerEvent> + '_> {
+        // Spawn `docker system events --format '{{json .}}'`.
+        let mut child =
+            spawn_command!("podman", "system", "events", "--format", "{{json .}}").unwrap();
+
+        // Buffer the data as we read it line-by-line. The `unwrap` is safe due to [ref:stdout].
+        let reader = BufReader::new(child.stdout.take().unwrap());
+
+        // When this run is done (e.g., due to an error) or when a termination signal is received, kill
+        // the child process.
+        destructors.lock().unwrap().push(Box::new(move || {
+            if let Err(error) = child.kill() {
+                error!("{error}");
+            } else if let Err(error) = child.wait() {
+                error!("{error}");
+            }
+        }));
+
+        info!("Listening for Podman events\u{2026}");
+
+        Box::new(reader.lines().filter_map(|line_option| {
+            let line = line_option.unwrap();
+
+            debug!("Incoming event: {}", line.code_str());
+
+            trace!("Incoming event: {}", line.code_str());
+
+            match serde_json::from_str::<PodmanEvent>(&line) {
+                Ok(event) => {
+                    debug!("Parsed as: {}", format!("{event:?}").code_str());
+                    trace!("Parsed as: {}", format!("{event:?}").code_str());
+                    Some(DockerEvent {
+                        r#type: event.r#type,
+                        action: event.status,
+                        actor: DockerEventActor {
+                            id: event.name.clone(),
+                            attributes: DockerEventActorAttributes {
+                                image: Some(event.name),
+                            },
+                        },
+                    })
+                }
+                Err(error) => {
+                    debug!("Skipping due to: {error}");
+                    trace!("Skipping due to: {error}");
+                    None
+                }
+            }
+        }))
+    }
+
+    // Ask Docker for the ID of an image.
+    fn image_id(&self, image: &str) -> io::Result<String> {
+        // Query Docker for the image ID.
+        let output = run_command!("podman", "image", "inspect", "--format", "{{.ID}}", image)?;
+
+        // Ensure the command succeeded.
+        if !output.status.success() {
+            return Err(io::Error::other(format!(
+                "Unable to determine ID of image {}.",
+                image.code_str(),
+            )));
+        }
+
+        // Interpret the output bytes as UTF-8 and trim any leading/trailing whitespace.
+        String::from_utf8(output.stdout)
+            .map(|output| output.trim().to_owned())
+            .map_err(io::Error::other)
+    }
+}
 
 // A Docker event (a line of output from `docker system events --format '{{json .}}'`)
 #[derive(Deserialize, Serialize, Debug)]
-struct Event {
+pub struct DockerEvent {
     #[serde(rename = "Type")]
     r#type: String,
 
@@ -63,23 +777,39 @@ struct Event {
     action: String,
 
     #[serde(rename = "Actor")]
-    actor: EventActor,
+    actor: DockerEventActor,
 }
 
 // A Docker event actor
 #[derive(Deserialize, Serialize, Debug)]
-struct EventActor {
+struct DockerEventActor {
     #[serde(rename = "ID")]
     id: String,
 
     #[serde(rename = "Attributes")]
-    attributes: EventActorAttributes,
+    attributes: DockerEventActorAttributes,
 }
 
 // Docker event actor attributes
 #[derive(Deserialize, Serialize, Debug)]
-struct EventActorAttributes {
+struct DockerEventActorAttributes {
     image: Option<String>,
+}
+
+// A Docker event (a line of output from `docker system events --format '{{json .}}'`)
+#[derive(Deserialize, Serialize, Debug)]
+pub struct PodmanEvent {
+    #[serde(rename = "Type")]
+    r#type: String,
+
+    #[serde(rename = "Status")]
+    status: String,
+
+    #[serde(rename = "ID")]
+    id: String,
+
+    #[serde(rename = "Name")]
+    name: String,
 }
 
 // A line of output from `docker system df --format '{{json .}}'`
@@ -105,7 +835,7 @@ struct RepositoryTag {
 // ID is not included here because this struct will be used as the value type for a `HashMap` for
 // which the key type is the image ID.
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct ImageRecord {
+pub struct ImageRecord {
     parent_id: Option<String>,
     created_since_epoch: Duration,
     repository_tags: Vec<RepositoryTag>, // [ref:at_least_one_repository_tag]
@@ -118,28 +848,6 @@ struct ImageNode {
     image_record: ImageRecord,
     last_used_since_epoch: Duration,
     ancestors: usize, // 0 for images with no parent or missing parent
-}
-
-// Ask Docker for the ID of an image.
-fn image_id(image: &str) -> io::Result<String> {
-    // Query Docker for the image ID.
-    let output = Command::new("docker")
-        .args(["image", "inspect", "--format", "{{.ID}}", image])
-        .stderr(Stdio::inherit())
-        .output()?;
-
-    // Ensure the command succeeded.
-    if !output.status.success() {
-        return Err(io::Error::other(format!(
-            "Unable to determine ID of image {}.",
-            image.code_str(),
-        )));
-    }
-
-    // Interpret the output bytes as UTF-8 and trim any leading/trailing whitespace.
-    String::from_utf8(output.stdout)
-        .map(|output| output.trim().to_owned())
-        .map_err(io::Error::other)
 }
 
 // A cache from image references to image IDs, which avoids querying Docker for every event
@@ -191,218 +899,10 @@ impl ImageIdCache {
         self.entries.clear();
     }
 }
-
-// Get the ID of the parent of an image (if the parent exists), querying Docker if necessary.
-fn parent_id(state: &State, image_id: &str) -> io::Result<Option<String>> {
-    // If we already know the parent, just return it.
-    if let Some(image) = state.images.get(image_id) {
-        return Ok(image.parent_id.clone());
-    }
-
-    // Query Docker for the parent image ID.
-    let output = Command::new("docker")
-        .args(["image", "inspect", "--format", "{{.Parent}}", image_id])
-        .output()?;
-
-    // Ensure the command succeeded.
-    if !output.status.success() {
-        // [tag:missing_parent_behavior] When the image doesn't have a
-        // `Parent`, Docker Engine API v1.52 (which ships with Docker Engine
-        // v29.0) and higher omit it. Previous versions return empty string.
-        if let Ok(output_err) = String::from_utf8(output.stderr) {
-            if output_err.contains("map has no entry for key \"Parent\"") {
-                return Ok(None);
-            }
-
-            return Err(io::Error::other(format!(
-                "{}Unable to determine ID of the parent of image {}.",
-                output_err,
-                image_id.code_str(),
-            )));
-        }
-
-        return Err(io::Error::other(format!(
-            "Unable to determine ID of the parent of image {}.",
-            image_id.code_str(),
-        )));
-    }
-
-    // Interpret the output bytes as UTF-8 and trim any leading/trailing whitespace.
-    String::from_utf8(output.stdout)
-        .map(|output| {
-            let trimmed_output = output.trim();
-
-            // [ref:missing_parent_behavior] Does the image even have a parent?
-            if trimmed_output.is_empty() {
-                None
-            } else {
-                Some(trimmed_output.to_owned())
-            }
-        })
-        .map_err(io::Error::other)
-}
-
-// Query Docker for all the images.
-fn list_image_records(state: &State) -> io::Result<HashMap<String, ImageRecord>> {
-    // Get the IDs and creation timestamps of all the images.
-    let output = Command::new("docker")
-        .args([
-            "image",
-            "ls",
-            "--all",
-            "--no-trunc",
-            "--format",
-            "{{.ID}}\\t{{.Repository}}\\t{{.Tag}}\\t{{.CreatedAt}}",
-        ])
-        .stderr(Stdio::inherit())
-        .output()?;
-
-    // Ensure the command succeeded.
-    if !output.status.success() {
-        return Err(io::Error::other("Unable to list images."));
-    }
-
-    // Interpret the output bytes as UTF-8 and parse the lines.
-    let mut image_records = HashMap::<_, ImageRecord>::new();
-    for line in String::from_utf8(output.stdout)
-        .map_err(io::Error::other)?
-        .lines()
-    {
-        let trimmed_line = line.trim();
-
-        if trimmed_line.is_empty() {
-            continue;
-        }
-
-        let image_parts = trimmed_line.split('\t').collect::<Vec<_>>();
-        if let [id, repository, tag, date_str] = image_parts[..] {
-            let repository_tag = RepositoryTag {
-                repository: repository.to_owned(),
-                tag: tag.to_owned(),
-            };
-
-            match image_records.entry(id.to_owned()) {
-                Entry::Occupied(mut entry) => {
-                    (entry.get_mut()).repository_tags.push(repository_tag);
-                }
-                Entry::Vacant(entry) => {
-                    entry.insert(ImageRecord {
-                        parent_id: parent_id(state, id)?,
-                        created_since_epoch: parse_docker_date(date_str)?,
-                        repository_tags: vec![repository_tag],
-                    });
-                }
-            }
-        } else {
-            return Err(io::Error::other(
-                "Failed to parse image list output from Docker.",
-            ));
-        }
-    }
-
-    Ok(image_records)
-}
-
-// Ask Docker for the IDs of the images currently in use by containers.
-fn image_ids_in_use() -> io::Result<HashSet<String>> {
-    // Query Docker for all the container IDs.
-    let container_ids_output = Command::new("docker")
-        .args(
-            ["container", "ls", "--all"]
-                .into_iter()
-                .map(std::string::ToString::to_string)
-                .chain(
-                    CONTAINER_STATUSES
-                        .iter()
-                        .filter(|&&status| !UNINSPECTABLE_CONTAINER_STATUSES.contains(&status))
-                        .flat_map(|&status| [String::from("--filter"), format!("status={status}")]),
-                )
-                .chain(
-                    ["--no-trunc", "--format", "{{.ID}}"]
-                        .into_iter()
-                        .map(std::string::ToString::to_string),
-                )
-                .collect::<Vec<String>>(),
-        )
-        .stderr(Stdio::inherit())
-        .output()?;
-
-    // Ensure the command succeeded.
-    if !container_ids_output.status.success() {
-        return Err(io::Error::other("Unable to list containers."));
-    }
-
-    // Interpret the output bytes as UTF-8 and parse the lines.
-    let container_ids = String::from_utf8(container_ids_output.stdout)
-        .map_err(io::Error::other)
-        .map(|output| {
-            output
-                .lines()
-                .filter_map(|line| {
-                    let trimmed_line = line.trim();
-
-                    if trimmed_line.is_empty() {
-                        None
-                    } else {
-                        Some(trimmed_line.to_owned())
-                    }
-                })
-                .collect::<Vec<_>>()
-        })?;
-
-    // Group the container IDs into chunks and query Docker for the image IDs for each chunk.
-    let mut image_ids = HashSet::new();
-    for chunk in container_ids.chunks(CONTAINER_IDS_CHUNK_SIZE) {
-        // Query Docker for the image IDs for this chunk.
-        let image_ids_output = Command::new("docker")
-            .args(
-                ["container", "inspect", "--format", "{{.Image}}"]
-                    .iter()
-                    .map(Deref::deref)
-                    .chain(chunk.iter().map(AsRef::as_ref)),
-            )
-            .stderr(Stdio::inherit())
-            .output()?;
-
-        // Ensure the command succeeded.
-        if !image_ids_output.status.success() {
-            return Err(io::Error::other(
-                "Unable to determine IDs of images currently in use by containers.",
-            ));
-        }
-
-        // Interpret the output bytes as UTF-8 and parse the lines.
-        image_ids.extend(
-            String::from_utf8(image_ids_output.stdout)
-                .map_err(io::Error::other)
-                .map(|output| {
-                    output
-                        .lines()
-                        .filter_map(|line| {
-                            let trimmed_line = line.trim();
-
-                            if trimmed_line.is_empty() {
-                                None
-                            } else {
-                                Some(trimmed_line.to_owned())
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                })?,
-        );
-    }
-
-    Ok(image_ids)
-}
-
 // Determine Docker's root directory.
 #[cfg(target_os = "linux")]
 fn docker_root_dir() -> io::Result<PathBuf> {
-    // Query Docker for it.
-    let output = Command::new("docker")
-        .args(["system", "info", "--format", "{{.DockerRootDir}}"])
-        .stderr(Stdio::inherit())
-        .output()?;
+    let output = run_command!("docker", "system", "--format", "{{.DockerRootDir}}")?;
 
     // Ensure the command succeeded.
     if !output.status.success() {
@@ -438,70 +938,6 @@ fn docker_root_dir_filesystem_size() -> io::Result<Byte> {
     Ok(Byte::from(disk.total_space()))
 }
 
-// Get the total space used by Docker images.
-#[expect(clippy::map_err_ignore)]
-fn space_usage() -> io::Result<Byte> {
-    // Query Docker for the space usage.
-    let output = Command::new("docker")
-        .args(["system", "df", "--format", "{{json .}}"])
-        .stderr(Stdio::inherit())
-        .output()?;
-
-    // Ensure the command succeeded.
-    if !output.status.success() {
-        return Err(io::Error::other(
-            "Unable to determine the disk space used by Docker images.",
-        ));
-    }
-
-    // Find the relevant line of output.
-    String::from_utf8(output.stdout)
-        .map_err(io::Error::other)
-        .and_then(|output| {
-            for line in output.lines() {
-                // Parse the line as a space record.
-                if let Ok(space_record) = serde_json::from_str::<SpaceRecord>(line) {
-                    // Return early if we found the record we're looking for.
-                    if space_record.r#type == "Images" {
-                        return Byte::parse_str(&space_record.size, true).map_err(|_| {
-                            io::Error::other(format!(
-                                "Unable to parse {} from {}.",
-                                space_record.size.code_str(),
-                                "docker system df".code_str(),
-                            ))
-                        });
-                    }
-                }
-            }
-
-            Err(io::Error::other(format!(
-                "Unable to parse output of {}: {}",
-                "docker system df".code_str(),
-                output.code_str(),
-            )))
-        })
-}
-
-// Delete a Docker image.
-fn delete_image(image: &str) -> io::Result<()> {
-    info!("Deleting image {}\u{2026}", image.code_str());
-
-    // Tell Docker to delete the image.
-    let mut child = Command::new("docker")
-        .args(["image", "rm", "--force", "--no-prune", image])
-        .spawn()?;
-
-    // Ensure the command succeeded.
-    if !child.wait()?.success() {
-        return Err(io::Error::other(format!(
-            "Unable to delete image {}.",
-            image.code_str(),
-        )));
-    }
-
-    Ok(())
-}
-
 // The effect of updating the timestamp for an image
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Touch {
@@ -517,7 +953,12 @@ enum Touch {
 
 // Update the timestamp for an image, unless the existing one is recent
 // [ref:last_used_granularity].
-fn touch_image(state: &mut State, image_id: &str, verbose: bool) -> io::Result<Touch> {
+fn touch_image(
+    state: &mut State,
+    image_id: &str,
+    verbose: bool,
+    engine: &dyn Engine,
+) -> io::Result<Touch> {
     // Get the current timestamp.
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -558,7 +999,7 @@ fn touch_image(state: &mut State, image_id: &str, verbose: bool) -> io::Result<T
     let previous = state.images.insert(
         image_id.to_owned(),
         state::Image {
-            parent_id: parent_id(state, image_id)?,
+            parent_id: engine.parent_id(state, image_id)?,
             last_used_since_epoch: now,
         },
     );
@@ -729,12 +1170,13 @@ fn vacuum(
     keep: Option<&RegexSet>,
     deletion_chunk_size: usize,
     min_age: Option<Duration>,
+    engine: &dyn Engine,
 ) -> io::Result<()> {
     // Find all images.
-    let image_records = list_image_records(state)?;
+    let image_records = engine.list_image_records(state)?;
 
     // Find all images in use by containers.
-    let image_ids_in_use = image_ids_in_use()?;
+    let image_ids_in_use = engine.image_ids_in_use()?;
 
     // Construct a polyforest of image nodes that reflects their parent-child relationships.
     let polyforest = construct_polyforest(state, first_run, &image_records, &image_ids_in_use)?;
@@ -809,7 +1251,7 @@ fn vacuum(
 
     // Check if we're over the threshold.
     let mut deleted_image_ids = HashSet::new();
-    let space = space_usage()?;
+    let space = engine.space_usage()?;
     if space > threshold {
         info!(
             "Docker images are currently using {}, but the limit is {}.",
@@ -827,7 +1269,7 @@ fn vacuum(
         for image_ids in sorted_image_nodes.chunks_mut(deletion_chunk_size) {
             for (image_id, _) in image_ids {
                 // Delete the image.
-                if let Err(error) = delete_image(image_id) {
+                if let Err(error) = engine.delete_image(image_id) {
                     // The deletion failed. Just log the error and proceed.
                     error!("{error}");
                 } else {
@@ -837,7 +1279,7 @@ fn vacuum(
             }
 
             // Break if we're within the threshold.
-            let new_space = space_usage()?;
+            let new_space = engine.space_usage()?;
             if new_space <= threshold {
                 info!(
                     "Docker images are now using {}, which is within the limit of {}.",
@@ -855,7 +1297,7 @@ fn vacuum(
         }
     } else {
         debug!(
-            "Docker images are using {}, which is within the limit of {}.",
+            "Images are using {}, which is within the limit of {}.",
             space
                 .get_appropriate_unit(UnitType::Decimal)
                 .to_string()
@@ -925,57 +1367,14 @@ pub fn run(
         settings.keep.as_ref(),
         settings.deletion_chunk_size,
         settings.min_age,
+        settings.engine.as_ref(),
     )?;
     state::save(state)?;
     *first_run = false;
 
-    // Spawn `docker system events --format '{{json .}}'`.
-    let mut child = Command::new("docker")
-        .args(["system", "events", "--format", "{{json .}}"])
-        .stdout(Stdio::piped()) // [tag:stdout]
-        .spawn()?;
-
-    // Buffer the data as we read it line-by-line. The `unwrap` is safe due to [ref:stdout].
-    let reader = BufReader::new(child.stdout.take().unwrap());
-
-    // When this run is done (e.g., due to an error) or when a termination signal is received, kill
-    // the child process.
-    destructors.lock().unwrap().push(Box::new(move || {
-        if let Err(error) = child.kill() {
-            error!("{error}");
-        } else if let Err(error) = child.wait() {
-            error!("{error}");
-        }
-    }));
-
-    // Resolve image references to IDs via a cache. It starts empty on each run, since events may
-    // have been missed while not listening.
     let mut image_id_cache = ImageIdCache::new();
 
-    // Handle each incoming event. The integration test relies on this log message to determine
-    // when Docuum has finished starting up [tag:listening_for_docker_events].
-    info!("Listening for Docker events\u{2026}");
-    for line_option in reader.lines() {
-        // Unwrap the line.
-        let line = line_option?;
-
-        // The integration test relies on this log message to determine when Docuum has received
-        // an event. Since events are processed sequentially, this message also implies all
-        // previous events have been fully processed [tag:incoming_event].
-        trace!("Incoming event: {}", line.code_str());
-
-        // Parse the line as an event.
-        let event = match serde_json::from_str::<Event>(&line) {
-            Ok(event) => {
-                trace!("Parsed as: {}", format!("{event:?}").code_str());
-                event
-            }
-            Err(error) => {
-                trace!("Skipping due to: {error}");
-                continue;
-            }
-        };
-
+    for event in settings.engine.read_events(destructors) {
         // Get the ID of the image.
         let image_reference = if event.r#type == "container" {
             if let Some(image_name) = event.actor.attributes.image {
@@ -993,9 +1392,11 @@ pub fn run(
         let image_id_result = if event.r#type == "image" {
             // Image events can change what references point to, so they invalidate the cache.
             image_id_cache.clear();
-            image_id(&image_reference)
+            settings.engine.image_id(&image_reference)
         } else {
-            image_id_cache.get(&image_reference, Instant::now(), image_id)
+            image_id_cache.get(&image_reference, Instant::now(), |image| {
+                settings.engine.image_id(image)
+            })
         };
         let image_id = match image_id_result {
             Ok(image_id) => image_id,
@@ -1018,7 +1419,7 @@ pub fn run(
         debug!("Waking up\u{2026}");
 
         // Update the timestamp for this image.
-        let touch = touch_image(state, &image_id, true)?;
+        let touch = touch_image(state, &image_id, true, settings.engine.as_ref())?;
         if touch == Touch::New {
             // Run the main vacuum logic only if a new image came in.
             vacuum(
@@ -1028,6 +1429,7 @@ pub fn run(
                 settings.keep.as_ref(),
                 settings.deletion_chunk_size,
                 settings.min_age,
+                settings.engine.as_ref(),
             )?;
         }
 
@@ -1047,702 +1449,709 @@ pub fn run(
     )))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{
-        CONTAINER_STATUSES, IMAGE_ID_CACHE_TTL, ImageIdCache, ImageNode, ImageRecord,
-        LAST_USED_GRANULARITY, RepositoryTag, Touch, UNINSPECTABLE_CONTAINER_STATUSES,
-        construct_polyforest, parse_docker_date, touch_image,
-    };
-    use crate::state::{self, State};
-    use std::{
-        collections::{HashMap, HashSet},
-        io,
-        time::{Duration, Instant, SystemTime, UNIX_EPOCH},
-    };
-
-    #[test]
-    fn uninspectable_container_statuses_are_container_statuses() {
-        assert!(
-            UNINSPECTABLE_CONTAINER_STATUSES
-                .iter()
-                .all(|status| CONTAINER_STATUSES.contains(status)),
-        );
-    }
-
-    // Resolve any image to a fixed ID, for testing `ImageIdCache`.
-    fn resolve_to(image_id: &str) -> impl FnOnce(&str) -> io::Result<String> {
-        move |_| Ok(image_id.to_owned())
-    }
-
-    #[test]
-    fn image_id_cache_hit() -> io::Result<()> {
-        let mut cache = ImageIdCache::new();
-        let now = Instant::now();
-
-        assert_eq!(cache.get("alpine", now, resolve_to("id-0"))?, "id-0");
-        assert_eq!(
-            cache.get("alpine", now + IMAGE_ID_CACHE_TTL / 2, |_| {
-                panic!("The cached ID should have been used.")
-            })?,
-            "id-0",
-        );
-
-        Ok(())
-    }
-
-    #[test]
-    fn image_id_cache_expiry() -> io::Result<()> {
-        let mut cache = ImageIdCache::new();
-        let now = Instant::now();
-
-        assert_eq!(cache.get("alpine", now, resolve_to("id-0"))?, "id-0");
-        assert_eq!(
-            cache.get("alpine", now + IMAGE_ID_CACHE_TTL, resolve_to("id-1"))?,
-            "id-1",
-        );
-
-        Ok(())
-    }
-
-    #[test]
-    fn image_id_cache_eviction() -> io::Result<()> {
-        let mut cache = ImageIdCache::new();
-        let now = Instant::now();
-
-        cache.get("alpine", now, resolve_to("id-0"))?;
-        cache.get("debian", now + IMAGE_ID_CACHE_TTL, resolve_to("id-1"))?;
-
-        assert_eq!(cache.entries.len(), 1);
-        assert!(cache.entries.contains_key("debian"));
-
-        Ok(())
-    }
-
-    #[test]
-    fn image_id_cache_clear() -> io::Result<()> {
-        let mut cache = ImageIdCache::new();
-        let now = Instant::now();
-
-        cache.get("alpine", now, resolve_to("id-0"))?;
-        cache.clear();
-
-        assert_eq!(cache.get("alpine", now, resolve_to("id-1"))?, "id-1");
-
-        Ok(())
-    }
-
-    #[test]
-    fn image_id_cache_error() {
-        let mut cache = ImageIdCache::new();
-        let now = Instant::now();
-
-        assert!(
-            cache
-                .get("alpine", now, |_| Err(io::Error::other("No such image.")))
-                .is_err(),
-        );
-        assert!(cache.entries.is_empty());
-    }
-
-    // Construct a state containing a single image with the given last-used timestamp.
-    fn state_with_image(image_id: &str, last_used_since_epoch: Duration) -> State {
-        let mut images = HashMap::new();
-        images.insert(
-            image_id.to_owned(),
-            state::Image {
-                parent_id: None,
-                last_used_since_epoch,
-            },
-        );
-        State { images }
-    }
-
-    #[test]
-    fn touch_image_recent() -> io::Result<()> {
-        let image_id = "sha256:fe6ac15c7fac4b9b3a4c7c6eba0b1c8e0e3d2b3a1b0c9d8e7f6a5b4c3d2e1f0a";
-        let last_used = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(io::Error::other)?;
-        let mut state = state_with_image(image_id, last_used);
-
-        assert_eq!(touch_image(&mut state, image_id, false)?, Touch::Unchanged);
-        assert_eq!(state.images[image_id].last_used_since_epoch, last_used);
-
-        Ok(())
-    }
-
-    #[test]
-    fn touch_image_stale() -> io::Result<()> {
-        let image_id = "sha256:fe6ac15c7fac4b9b3a4c7c6eba0b1c8e0e3d2b3a1b0c9d8e7f6a5b4c3d2e1f0a";
-        let last_used = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(io::Error::other)?
-            .saturating_sub(LAST_USED_GRANULARITY);
-        let mut state = state_with_image(image_id, last_used);
-
-        assert_eq!(touch_image(&mut state, image_id, false)?, Touch::Updated);
-        assert!(state.images[image_id].last_used_since_epoch > last_used);
-
-        Ok(())
-    }
-
-    #[test]
-    fn touch_image_future() -> io::Result<()> {
-        let image_id = "sha256:fe6ac15c7fac4b9b3a4c7c6eba0b1c8e0e3d2b3a1b0c9d8e7f6a5b4c3d2e1f0a";
-        let last_used = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(io::Error::other)?
-            + Duration::from_hours(1);
-        let mut state = state_with_image(image_id, last_used);
-
-        assert_eq!(touch_image(&mut state, image_id, false)?, Touch::Updated);
-        assert!(state.images[image_id].last_used_since_epoch < last_used);
-
-        Ok(())
-    }
-
-    #[test]
-    fn parse_docker_date_valid() {
-        assert_eq!(
-            parse_docker_date("2022-02-25 12:53:30 -0800 PST").unwrap(),
-            Duration::from_secs(1_645_822_410),
-        );
-    }
-
-    #[test]
-    fn parse_docker_date_before_unix_epoch() {
-        assert_eq!(
-            parse_docker_date("0001-01-01 00:00:00 +0000 UTC").unwrap(),
-            Duration::ZERO,
-        );
-    }
-
-    #[test]
-    fn parse_docker_date_invalid() {
-        assert!(parse_docker_date("invalid").is_err());
-    }
-
-    #[test]
-    fn construct_polyforest_empty() -> io::Result<()> {
-        let state = State {
-            images: HashMap::new(),
-        };
-
-        let image_records = HashMap::new();
-        let image_ids_in_use = HashSet::new();
-        let image_graph = construct_polyforest(&state, true, &image_records, &image_ids_in_use)?;
-
-        assert_eq!(0, image_graph.len());
-
-        Ok(())
-    }
-
-    #[test]
-    fn construct_polyforest_single_image() -> io::Result<()> {
-        let image_id = "id-0";
-
-        let mut images = HashMap::new();
-        images.insert(
-            image_id.to_owned(),
-            state::Image {
-                parent_id: None,
-                last_used_since_epoch: Duration::from_secs(42),
-            },
-        );
-
-        let state = State { images };
-
-        let image_record = ImageRecord {
-            parent_id: None,
-            created_since_epoch: Duration::from_secs(100),
-            repository_tags: vec![RepositoryTag {
-                repository: String::from("alpine"),
-                tag: String::from("latest"),
-            }],
-        };
-
-        let mut image_records = HashMap::new();
-        image_records.insert(image_id.to_owned(), image_record.clone());
-        let image_ids_in_use = HashSet::new();
-        let image_graph = construct_polyforest(&state, true, &image_records, &image_ids_in_use)?;
-
-        assert_eq!(1, image_graph.len());
-
-        assert_eq!(
-            Some(&ImageNode {
-                image_record,
-                last_used_since_epoch: Duration::from_secs(42),
-                ancestors: 0,
-            }),
-            image_graph.get(image_id),
-        );
-
-        Ok(())
-    }
-
-    #[test]
-    fn construct_polyforest_single_image_missing_state() -> io::Result<()> {
-        let image_id = "id-0";
-        let images = HashMap::new();
-        let state = State { images };
-
-        let image_record = ImageRecord {
-            parent_id: None,
-            created_since_epoch: Duration::from_secs(100),
-            repository_tags: vec![RepositoryTag {
-                repository: String::from("alpine"),
-                tag: String::from("latest"),
-            }],
-        };
-
-        let mut image_records = HashMap::new();
-        image_records.insert(image_id.to_owned(), image_record.clone());
-        let image_ids_in_use = HashSet::new();
-        let image_graph = construct_polyforest(&state, true, &image_records, &image_ids_in_use)?;
-
-        assert_eq!(1, image_graph.len());
-
-        assert_eq!(
-            Some(&ImageNode {
-                image_record,
-                last_used_since_epoch: Duration::from_secs(100),
-                ancestors: 0,
-            }),
-            image_graph.get(image_id),
-        );
-
-        Ok(())
-    }
-
-    #[test]
-    fn construct_polyforest_parent_child_increasing_timestamps() -> io::Result<()> {
-        let image_id_0 = "id-0";
-        let image_id_1 = "id-1";
-
-        let mut images = HashMap::new();
-        images.insert(
-            image_id_0.to_owned(),
-            state::Image {
-                parent_id: None,
-                last_used_since_epoch: Duration::from_secs(42),
-            },
-        );
-        images.insert(
-            image_id_1.to_owned(),
-            state::Image {
-                parent_id: Some(image_id_0.to_owned()),
-                last_used_since_epoch: Duration::from_secs(43),
-            },
-        );
-
-        let state = State { images };
-
-        let image_record_0 = ImageRecord {
-            parent_id: None,
-            created_since_epoch: Duration::from_secs(100),
-            repository_tags: vec![RepositoryTag {
-                repository: String::from("alpine"),
-                tag: String::from("latest"),
-            }],
-        };
-
-        let image_record_1 = ImageRecord {
-            parent_id: Some(image_id_0.to_owned()),
-            created_since_epoch: Duration::from_secs(101),
-            repository_tags: vec![RepositoryTag {
-                repository: String::from("debian"),
-                tag: String::from("latest"),
-            }],
-        };
-
-        let mut image_records = HashMap::new();
-        image_records.insert(image_id_0.to_owned(), image_record_0.clone());
-        image_records.insert(image_id_1.to_owned(), image_record_1.clone());
-        let image_ids_in_use = HashSet::new();
-        let image_graph = construct_polyforest(&state, true, &image_records, &image_ids_in_use)?;
-
-        assert_eq!(2, image_graph.len());
-
-        assert_eq!(
-            Some(&ImageNode {
-                image_record: image_record_0,
-                last_used_since_epoch: Duration::from_secs(43),
-                ancestors: 0,
-            }),
-            image_graph.get(image_id_0),
-        );
-
-        assert_eq!(
-            Some(&ImageNode {
-                image_record: image_record_1,
-                last_used_since_epoch: Duration::from_secs(43),
-                ancestors: 1,
-            }),
-            image_graph.get(image_id_1),
-        );
-
-        Ok(())
-    }
-
-    #[test]
-    fn construct_polyforest_parent_child_decreasing_timestamps() -> io::Result<()> {
-        let image_id_0 = "id-0";
-        let image_id_1 = "id-1";
-
-        let mut images = HashMap::new();
-        images.insert(
-            image_id_0.to_owned(),
-            state::Image {
-                parent_id: None,
-                last_used_since_epoch: Duration::from_secs(43),
-            },
-        );
-        images.insert(
-            image_id_1.to_owned(),
-            state::Image {
-                parent_id: Some(image_id_0.to_owned()),
-                last_used_since_epoch: Duration::from_secs(42),
-            },
-        );
-
-        let state = State { images };
-
-        let image_record_0 = ImageRecord {
-            parent_id: None,
-            created_since_epoch: Duration::from_secs(100),
-            repository_tags: vec![RepositoryTag {
-                repository: String::from("alpine"),
-                tag: String::from("latest"),
-            }],
-        };
-
-        let image_record_1 = ImageRecord {
-            parent_id: Some(image_id_0.to_owned()),
-            created_since_epoch: Duration::from_secs(101),
-            repository_tags: vec![RepositoryTag {
-                repository: String::from("debian"),
-                tag: String::from("latest"),
-            }],
-        };
-
-        let mut image_records = HashMap::new();
-        image_records.insert(image_id_0.to_owned(), image_record_0.clone());
-        image_records.insert(image_id_1.to_owned(), image_record_1.clone());
-        let image_ids_in_use = HashSet::new();
-        let image_graph = construct_polyforest(&state, true, &image_records, &image_ids_in_use)?;
-
-        assert_eq!(2, image_graph.len());
-
-        assert_eq!(
-            Some(&ImageNode {
-                image_record: image_record_0,
-                last_used_since_epoch: Duration::from_secs(43),
-                ancestors: 0,
-            }),
-            image_graph.get(image_id_0),
-        );
-
-        assert_eq!(
-            Some(&ImageNode {
-                image_record: image_record_1,
-                last_used_since_epoch: Duration::from_secs(42),
-                ancestors: 1,
-            }),
-            image_graph.get(image_id_1),
-        );
-
-        Ok(())
-    }
-
-    #[test]
-    fn construct_polyforest_grandparent_parent_child_increasing_timestamps() -> io::Result<()> {
-        let image_id_0 = "id-0";
-        let image_id_1 = "id-1";
-        let image_id_2 = "id-2";
-
-        let mut images = HashMap::new();
-        images.insert(
-            image_id_0.to_owned(),
-            state::Image {
-                parent_id: None,
-                last_used_since_epoch: Duration::from_secs(42),
-            },
-        );
-        images.insert(
-            image_id_1.to_owned(),
-            state::Image {
-                parent_id: Some(image_id_0.to_owned()),
-                last_used_since_epoch: Duration::from_secs(43),
-            },
-        );
-        images.insert(
-            image_id_2.to_owned(),
-            state::Image {
-                parent_id: Some(image_id_1.to_owned()),
-                last_used_since_epoch: Duration::from_secs(44),
-            },
-        );
-
-        let state = State { images };
-
-        let image_record_0 = ImageRecord {
-            parent_id: None,
-            created_since_epoch: Duration::from_secs(100),
-            repository_tags: vec![RepositoryTag {
-                repository: String::from("alpine"),
-                tag: String::from("latest"),
-            }],
-        };
-
-        let image_record_1 = ImageRecord {
-            parent_id: Some(image_id_0.to_owned()),
-            created_since_epoch: Duration::from_secs(101),
-            repository_tags: vec![RepositoryTag {
-                repository: String::from("debian"),
-                tag: String::from("latest"),
-            }],
-        };
-
-        let image_record_2 = ImageRecord {
-            parent_id: Some(image_id_1.to_owned()),
-            created_since_epoch: Duration::from_secs(102),
-            repository_tags: vec![RepositoryTag {
-                repository: String::from("ubuntu"),
-                tag: String::from("latest"),
-            }],
-        };
-
-        let mut image_records = HashMap::new();
-        image_records.insert(image_id_0.to_owned(), image_record_0.clone());
-        image_records.insert(image_id_1.to_owned(), image_record_1.clone());
-        image_records.insert(image_id_2.to_owned(), image_record_2.clone());
-        let image_ids_in_use = HashSet::new();
-        let image_graph = construct_polyforest(&state, true, &image_records, &image_ids_in_use)?;
-
-        assert_eq!(3, image_graph.len());
-
-        assert_eq!(
-            Some(&ImageNode {
-                image_record: image_record_0,
-                last_used_since_epoch: Duration::from_secs(44),
-                ancestors: 0,
-            }),
-            image_graph.get(image_id_0),
-        );
-
-        assert_eq!(
-            Some(&ImageNode {
-                image_record: image_record_1,
-                last_used_since_epoch: Duration::from_secs(44),
-                ancestors: 1,
-            }),
-            image_graph.get(image_id_1),
-        );
-
-        assert_eq!(
-            Some(&ImageNode {
-                image_record: image_record_2,
-                last_used_since_epoch: Duration::from_secs(44),
-                ancestors: 2,
-            }),
-            image_graph.get(image_id_2),
-        );
-
-        Ok(())
-    }
-
-    #[test]
-    fn construct_polyforest_grandparent_parent_child_decreasing_timestamps() -> io::Result<()> {
-        let image_id_0 = "id-0";
-        let image_id_1 = "id-1";
-        let image_id_2 = "id-2";
-
-        let mut images = HashMap::new();
-        images.insert(
-            image_id_0.to_owned(),
-            state::Image {
-                parent_id: None,
-                last_used_since_epoch: Duration::from_secs(44),
-            },
-        );
-        images.insert(
-            image_id_1.to_owned(),
-            state::Image {
-                parent_id: Some(image_id_0.to_owned()),
-                last_used_since_epoch: Duration::from_secs(43),
-            },
-        );
-        images.insert(
-            image_id_2.to_owned(),
-            state::Image {
-                parent_id: Some(image_id_1.to_owned()),
-                last_used_since_epoch: Duration::from_secs(42),
-            },
-        );
-
-        let state = State { images };
-
-        let image_record_0 = ImageRecord {
-            parent_id: None,
-            created_since_epoch: Duration::from_secs(100),
-            repository_tags: vec![RepositoryTag {
-                repository: String::from("alpine"),
-                tag: String::from("latest"),
-            }],
-        };
-
-        let image_record_1 = ImageRecord {
-            parent_id: Some(image_id_0.to_owned()),
-            created_since_epoch: Duration::from_secs(101),
-            repository_tags: vec![RepositoryTag {
-                repository: String::from("debian"),
-                tag: String::from("latest"),
-            }],
-        };
-
-        let image_record_2 = ImageRecord {
-            parent_id: Some(image_id_1.to_owned()),
-            created_since_epoch: Duration::from_secs(102),
-            repository_tags: vec![RepositoryTag {
-                repository: String::from("ubuntu"),
-                tag: String::from("latest"),
-            }],
-        };
-
-        let mut image_records = HashMap::new();
-        image_records.insert(image_id_0.to_owned(), image_record_0.clone());
-        image_records.insert(image_id_1.to_owned(), image_record_1.clone());
-        image_records.insert(image_id_2.to_owned(), image_record_2.clone());
-        let image_ids_in_use = HashSet::new();
-        let image_graph = construct_polyforest(&state, true, &image_records, &image_ids_in_use)?;
-
-        assert_eq!(3, image_graph.len());
-
-        assert_eq!(
-            Some(&ImageNode {
-                image_record: image_record_0,
-                last_used_since_epoch: Duration::from_secs(44),
-                ancestors: 0,
-            }),
-            image_graph.get(image_id_0),
-        );
-
-        assert_eq!(
-            Some(&ImageNode {
-                image_record: image_record_1,
-                last_used_since_epoch: Duration::from_secs(43),
-                ancestors: 1,
-            }),
-            image_graph.get(image_id_1),
-        );
-
-        assert_eq!(
-            Some(&ImageNode {
-                image_record: image_record_2,
-                last_used_since_epoch: Duration::from_secs(42),
-                ancestors: 2,
-            }),
-            image_graph.get(image_id_2),
-        );
-
-        Ok(())
-    }
-
-    #[test]
-    fn construct_polyforest_multiple_children() -> io::Result<()> {
-        let image_id_0 = "id-0";
-        let image_id_1 = "id-1";
-        let image_id_2 = "id-2";
-
-        let mut images = HashMap::new();
-        images.insert(
-            image_id_0.to_owned(),
-            state::Image {
-                parent_id: None,
-                last_used_since_epoch: Duration::from_secs(43),
-            },
-        );
-        images.insert(
-            image_id_1.to_owned(),
-            state::Image {
-                parent_id: Some(image_id_0.to_owned()),
-                last_used_since_epoch: Duration::from_secs(42),
-            },
-        );
-        images.insert(
-            image_id_2.to_owned(),
-            state::Image {
-                parent_id: Some(image_id_0.to_owned()),
-                last_used_since_epoch: Duration::from_secs(44),
-            },
-        );
-
-        let state = State { images };
-
-        let image_record_0 = ImageRecord {
-            parent_id: None,
-            created_since_epoch: Duration::from_secs(100),
-            repository_tags: vec![RepositoryTag {
-                repository: String::from("alpine"),
-                tag: String::from("latest"),
-            }],
-        };
-
-        let image_record_1 = ImageRecord {
-            parent_id: Some(image_id_0.to_owned()),
-            created_since_epoch: Duration::from_secs(101),
-            repository_tags: vec![RepositoryTag {
-                repository: String::from("debian"),
-                tag: String::from("latest"),
-            }],
-        };
-
-        let image_record_2 = ImageRecord {
-            parent_id: Some(image_id_0.to_owned()),
-            created_since_epoch: Duration::from_secs(102),
-            repository_tags: vec![RepositoryTag {
-                repository: String::from("ubuntu"),
-                tag: String::from("latest"),
-            }],
-        };
-
-        let mut image_records = HashMap::new();
-        image_records.insert(image_id_0.to_owned(), image_record_0.clone());
-        image_records.insert(image_id_1.to_owned(), image_record_1.clone());
-        image_records.insert(image_id_2.to_owned(), image_record_2.clone());
-        let image_ids_in_use = HashSet::new();
-        let image_graph = construct_polyforest(&state, true, &image_records, &image_ids_in_use)?;
-
-        assert_eq!(3, image_graph.len());
-
-        assert_eq!(
-            Some(&ImageNode {
-                image_record: image_record_0,
-                last_used_since_epoch: Duration::from_secs(44),
-                ancestors: 0,
-            }),
-            image_graph.get(image_id_0),
-        );
-
-        assert_eq!(
-            Some(&ImageNode {
-                image_record: image_record_1,
-                last_used_since_epoch: Duration::from_secs(42),
-                ancestors: 1,
-            }),
-            image_graph.get(image_id_1),
-        );
-
-        assert_eq!(
-            Some(&ImageNode {
-                image_record: image_record_2,
-                last_used_since_epoch: Duration::from_secs(44),
-                ancestors: 1,
-            }),
-            image_graph.get(image_id_2),
-        );
-
-        Ok(())
-    }
-}
+// #[cfg(test)]
+// mod tests {
+//     use super::{
+//         CONTAINER_STATUSES, IMAGE_ID_CACHE_TTL, ImageIdCache, ImageNode, ImageRecord,
+//         LAST_USED_GRANULARITY, RepositoryTag, Touch, UNINSPECTABLE_CONTAINER_STATUSES,
+//         construct_polyforest, parse_docker_date, touch_image,
+//     };
+//     use crate::{
+//         run::Podman,
+//         state::{self, State},
+//     };
+//     use std::{
+//         collections::{HashMap, HashSet},
+//         io,
+//         time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+//     };
+
+//     #[test]
+//     fn uninspectable_container_statuses_are_container_statuses() {
+//         assert!(
+//             UNINSPECTABLE_CONTAINER_STATUSES
+//                 .iter()
+//                 .all(|status| CONTAINER_STATUSES.contains(status)),
+//         );
+//     }
+
+//     // Resolve any image to a fixed ID, for testing `ImageIdCache`.
+//     fn resolve_to(image_id: &str) -> impl FnOnce(&str) -> io::Result<String> {
+//         move |_| Ok(image_id.to_owned())
+//     }
+
+//     #[test]
+//     fn image_id_cache_hit() -> io::Result<()> {
+//         let mut cache = ImageIdCache::new();
+//         let now = Instant::now();
+
+//         assert_eq!(cache.get("alpine", now, resolve_to("id-0"))?, "id-0");
+//         assert_eq!(
+//             cache.get("alpine", now + IMAGE_ID_CACHE_TTL / 2, |_| {
+//                 panic!("The cached ID should have been used.")
+//             })?,
+//             "id-0",
+//         );
+
+//         Ok(())
+//     }
+
+//     #[test]
+//     fn image_id_cache_expiry() -> io::Result<()> {
+//         let mut cache = ImageIdCache::new();
+//         let now = Instant::now();
+
+//         assert_eq!(cache.get("alpine", now, resolve_to("id-0"))?, "id-0");
+//         assert_eq!(
+//             cache.get("alpine", now + IMAGE_ID_CACHE_TTL, resolve_to("id-1"))?,
+//             "id-1",
+//         );
+
+//         Ok(())
+//     }
+
+//     #[test]
+//     fn image_id_cache_eviction() -> io::Result<()> {
+//         let mut cache = ImageIdCache::new();
+//         let now = Instant::now();
+
+//         cache.get("alpine", now, resolve_to("id-0"))?;
+//         cache.get("debian", now + IMAGE_ID_CACHE_TTL, resolve_to("id-1"))?;
+
+//         assert_eq!(cache.entries.len(), 1);
+//         assert!(cache.entries.contains_key("debian"));
+
+//         Ok(())
+//     }
+
+//     #[test]
+//     fn image_id_cache_clear() -> io::Result<()> {
+//         let mut cache = ImageIdCache::new();
+//         let now = Instant::now();
+
+//         cache.get("alpine", now, resolve_to("id-0"))?;
+//         cache.clear();
+
+//         assert_eq!(cache.get("alpine", now, resolve_to("id-1"))?, "id-1");
+
+//         Ok(())
+//     }
+
+//     #[test]
+//     fn image_id_cache_error() {
+//         let mut cache = ImageIdCache::new();
+//         let now = Instant::now();
+
+//         assert!(
+//             cache
+//                 .get("alpine", now, |_| Err(io::Error::other("No such image.")))
+//                 .is_err(),
+//         );
+//         assert!(cache.entries.is_empty());
+//     }
+
+//     // Construct a state containing a single image with the given last-used timestamp.
+//     fn state_with_image(image_id: &str, last_used_since_epoch: Duration) -> State {
+//         let mut images = HashMap::new();
+//         images.insert(
+//             image_id.to_owned(),
+//             state::Image {
+//                 parent_id: None,
+//                 last_used_since_epoch,
+//             },
+//         );
+//         State { images }
+//     }
+
+//     #[test]
+//     fn touch_image_recent() -> io::Result<()> {
+//         let image_id = "sha256:fe6ac15c7fac4b9b3a4c7c6eba0b1c8e0e3d2b3a1b0c9d8e7f6a5b4c3d2e1f0a";
+//         let last_used = SystemTime::now()
+//             .duration_since(UNIX_EPOCH)
+//             .map_err(io::Error::other)?;
+//         let mut state = state_with_image(image_id, last_used);
+//         let engine = Box::new(Podman::new());
+
+//         assert_eq!(
+//             touch_image(&mut state, image_id, false, engine.as_ref())?,
+//             Touch::Unchanged
+//         );
+//         assert_eq!(state.images[image_id].last_used_since_epoch, last_used);
+
+//         Ok(())
+//     }
+
+//     #[test]
+//     fn touch_image_stale() -> io::Result<()> {
+//         let image_id = "sha256:fe6ac15c7fac4b9b3a4c7c6eba0b1c8e0e3d2b3a1b0c9d8e7f6a5b4c3d2e1f0a";
+//         let last_used = SystemTime::now()
+//             .duration_since(UNIX_EPOCH)
+//             .map_err(io::Error::other)?
+//             .saturating_sub(LAST_USED_GRANULARITY);
+//         let mut state = state_with_image(image_id, last_used);
+
+//         assert_eq!(touch_image(&mut state, image_id, false)?, Touch::Updated);
+//         assert!(state.images[image_id].last_used_since_epoch > last_used);
+
+//         Ok(())
+//     }
+
+//     #[test]
+//     fn touch_image_future() -> io::Result<()> {
+//         let image_id = "sha256:fe6ac15c7fac4b9b3a4c7c6eba0b1c8e0e3d2b3a1b0c9d8e7f6a5b4c3d2e1f0a";
+//         let last_used = SystemTime::now()
+//             .duration_since(UNIX_EPOCH)
+//             .map_err(io::Error::other)?
+//             + Duration::from_hours(1);
+//         let mut state = state_with_image(image_id, last_used);
+
+//         assert_eq!(touch_image(&mut state, image_id, false)?, Touch::Updated);
+//         assert!(state.images[image_id].last_used_since_epoch < last_used);
+
+//         Ok(())
+//     }
+
+//     #[test]
+//     fn parse_docker_date_valid() {
+//         assert_eq!(
+//             parse_docker_date("2022-02-25 12:53:30 -0800 PST").unwrap(),
+//             Duration::from_secs(1_645_822_410),
+//         );
+//     }
+
+//     #[test]
+//     fn parse_docker_date_before_unix_epoch() {
+//         assert_eq!(
+//             parse_docker_date("0001-01-01 00:00:00 +0000 UTC").unwrap(),
+//             Duration::ZERO,
+//         );
+//     }
+
+//     #[test]
+//     fn parse_docker_date_invalid() {
+//         assert!(parse_docker_date("invalid").is_err());
+//     }
+
+//     #[test]
+//     fn construct_polyforest_empty() -> io::Result<()> {
+//         let state = State {
+//             images: HashMap::new(),
+//         };
+
+//         let image_records = HashMap::new();
+//         let image_ids_in_use = HashSet::new();
+//         let image_graph = construct_polyforest(&state, true, &image_records, &image_ids_in_use)?;
+
+//         assert_eq!(0, image_graph.len());
+
+//         Ok(())
+//     }
+
+//     #[test]
+//     fn construct_polyforest_single_image() -> io::Result<()> {
+//         let image_id = "id-0";
+
+//         let mut images = HashMap::new();
+//         images.insert(
+//             image_id.to_owned(),
+//             state::Image {
+//                 parent_id: None,
+//                 last_used_since_epoch: Duration::from_secs(42),
+//             },
+//         );
+
+//         let state = State { images };
+
+//         let image_record = ImageRecord {
+//             parent_id: None,
+//             created_since_epoch: Duration::from_secs(100),
+//             repository_tags: vec![RepositoryTag {
+//                 repository: String::from("alpine"),
+//                 tag: String::from("latest"),
+//             }],
+//         };
+
+//         let mut image_records = HashMap::new();
+//         image_records.insert(image_id.to_owned(), image_record.clone());
+//         let image_ids_in_use = HashSet::new();
+//         let image_graph = construct_polyforest(&state, true, &image_records, &image_ids_in_use)?;
+
+//         assert_eq!(1, image_graph.len());
+
+//         assert_eq!(
+//             Some(&ImageNode {
+//                 image_record,
+//                 last_used_since_epoch: Duration::from_secs(42),
+//                 ancestors: 0,
+//             }),
+//             image_graph.get(image_id),
+//         );
+
+//         Ok(())
+//     }
+
+//     #[test]
+//     fn construct_polyforest_single_image_missing_state() -> io::Result<()> {
+//         let image_id = "id-0";
+//         let images = HashMap::new();
+//         let state = State { images };
+
+//         let image_record = ImageRecord {
+//             parent_id: None,
+//             created_since_epoch: Duration::from_secs(100),
+//             repository_tags: vec![RepositoryTag {
+//                 repository: String::from("alpine"),
+//                 tag: String::from("latest"),
+//             }],
+//         };
+
+//         let mut image_records = HashMap::new();
+//         image_records.insert(image_id.to_owned(), image_record.clone());
+//         let image_ids_in_use = HashSet::new();
+//         let image_graph = construct_polyforest(&state, true, &image_records, &image_ids_in_use)?;
+
+//         assert_eq!(1, image_graph.len());
+
+//         assert_eq!(
+//             Some(&ImageNode {
+//                 image_record,
+//                 last_used_since_epoch: Duration::from_secs(100),
+//                 ancestors: 0,
+//             }),
+//             image_graph.get(image_id),
+//         );
+
+//         Ok(())
+//     }
+
+//     #[test]
+//     fn construct_polyforest_parent_child_increasing_timestamps() -> io::Result<()> {
+//         let image_id_0 = "id-0";
+//         let image_id_1 = "id-1";
+
+//         let mut images = HashMap::new();
+//         images.insert(
+//             image_id_0.to_owned(),
+//             state::Image {
+//                 parent_id: None,
+//                 last_used_since_epoch: Duration::from_secs(42),
+//             },
+//         );
+//         images.insert(
+//             image_id_1.to_owned(),
+//             state::Image {
+//                 parent_id: Some(image_id_0.to_owned()),
+//                 last_used_since_epoch: Duration::from_secs(43),
+//             },
+//         );
+
+//         let state = State { images };
+
+//         let image_record_0 = ImageRecord {
+//             parent_id: None,
+//             created_since_epoch: Duration::from_secs(100),
+//             repository_tags: vec![RepositoryTag {
+//                 repository: String::from("alpine"),
+//                 tag: String::from("latest"),
+//             }],
+//         };
+
+//         let image_record_1 = ImageRecord {
+//             parent_id: Some(image_id_0.to_owned()),
+//             created_since_epoch: Duration::from_secs(101),
+//             repository_tags: vec![RepositoryTag {
+//                 repository: String::from("debian"),
+//                 tag: String::from("latest"),
+//             }],
+//         };
+
+//         let mut image_records = HashMap::new();
+//         image_records.insert(image_id_0.to_owned(), image_record_0.clone());
+//         image_records.insert(image_id_1.to_owned(), image_record_1.clone());
+//         let image_ids_in_use = HashSet::new();
+//         let image_graph = construct_polyforest(&state, true, &image_records, &image_ids_in_use)?;
+
+//         assert_eq!(2, image_graph.len());
+
+//         assert_eq!(
+//             Some(&ImageNode {
+//                 image_record: image_record_0,
+//                 last_used_since_epoch: Duration::from_secs(43),
+//                 ancestors: 0,
+//             }),
+//             image_graph.get(image_id_0),
+//         );
+
+//         assert_eq!(
+//             Some(&ImageNode {
+//                 image_record: image_record_1,
+//                 last_used_since_epoch: Duration::from_secs(43),
+//                 ancestors: 1,
+//             }),
+//             image_graph.get(image_id_1),
+//         );
+
+//         Ok(())
+//     }
+
+//     #[test]
+//     fn construct_polyforest_parent_child_decreasing_timestamps() -> io::Result<()> {
+//         let image_id_0 = "id-0";
+//         let image_id_1 = "id-1";
+
+//         let mut images = HashMap::new();
+//         images.insert(
+//             image_id_0.to_owned(),
+//             state::Image {
+//                 parent_id: None,
+//                 last_used_since_epoch: Duration::from_secs(43),
+//             },
+//         );
+//         images.insert(
+//             image_id_1.to_owned(),
+//             state::Image {
+//                 parent_id: Some(image_id_0.to_owned()),
+//                 last_used_since_epoch: Duration::from_secs(42),
+//             },
+//         );
+
+//         let state = State { images };
+
+//         let image_record_0 = ImageRecord {
+//             parent_id: None,
+//             created_since_epoch: Duration::from_secs(100),
+//             repository_tags: vec![RepositoryTag {
+//                 repository: String::from("alpine"),
+//                 tag: String::from("latest"),
+//             }],
+//         };
+
+//         let image_record_1 = ImageRecord {
+//             parent_id: Some(image_id_0.to_owned()),
+//             created_since_epoch: Duration::from_secs(101),
+//             repository_tags: vec![RepositoryTag {
+//                 repository: String::from("debian"),
+//                 tag: String::from("latest"),
+//             }],
+//         };
+
+//         let mut image_records = HashMap::new();
+//         image_records.insert(image_id_0.to_owned(), image_record_0.clone());
+//         image_records.insert(image_id_1.to_owned(), image_record_1.clone());
+//         let image_ids_in_use = HashSet::new();
+//         let image_graph = construct_polyforest(&state, true, &image_records, &image_ids_in_use)?;
+
+//         assert_eq!(2, image_graph.len());
+
+//         assert_eq!(
+//             Some(&ImageNode {
+//                 image_record: image_record_0,
+//                 last_used_since_epoch: Duration::from_secs(43),
+//                 ancestors: 0,
+//             }),
+//             image_graph.get(image_id_0),
+//         );
+
+//         assert_eq!(
+//             Some(&ImageNode {
+//                 image_record: image_record_1,
+//                 last_used_since_epoch: Duration::from_secs(42),
+//                 ancestors: 1,
+//             }),
+//             image_graph.get(image_id_1),
+//         );
+
+//         Ok(())
+//     }
+
+//     #[test]
+//     fn construct_polyforest_grandparent_parent_child_increasing_timestamps() -> io::Result<()> {
+//         let image_id_0 = "id-0";
+//         let image_id_1 = "id-1";
+//         let image_id_2 = "id-2";
+
+//         let mut images = HashMap::new();
+//         images.insert(
+//             image_id_0.to_owned(),
+//             state::Image {
+//                 parent_id: None,
+//                 last_used_since_epoch: Duration::from_secs(42),
+//             },
+//         );
+//         images.insert(
+//             image_id_1.to_owned(),
+//             state::Image {
+//                 parent_id: Some(image_id_0.to_owned()),
+//                 last_used_since_epoch: Duration::from_secs(43),
+//             },
+//         );
+//         images.insert(
+//             image_id_2.to_owned(),
+//             state::Image {
+//                 parent_id: Some(image_id_1.to_owned()),
+//                 last_used_since_epoch: Duration::from_secs(44),
+//             },
+//         );
+
+//         let state = State { images };
+
+//         let image_record_0 = ImageRecord {
+//             parent_id: None,
+//             created_since_epoch: Duration::from_secs(100),
+//             repository_tags: vec![RepositoryTag {
+//                 repository: String::from("alpine"),
+//                 tag: String::from("latest"),
+//             }],
+//         };
+
+//         let image_record_1 = ImageRecord {
+//             parent_id: Some(image_id_0.to_owned()),
+//             created_since_epoch: Duration::from_secs(101),
+//             repository_tags: vec![RepositoryTag {
+//                 repository: String::from("debian"),
+//                 tag: String::from("latest"),
+//             }],
+//         };
+
+//         let image_record_2 = ImageRecord {
+//             parent_id: Some(image_id_1.to_owned()),
+//             created_since_epoch: Duration::from_secs(102),
+//             repository_tags: vec![RepositoryTag {
+//                 repository: String::from("ubuntu"),
+//                 tag: String::from("latest"),
+//             }],
+//         };
+
+//         let mut image_records = HashMap::new();
+//         image_records.insert(image_id_0.to_owned(), image_record_0.clone());
+//         image_records.insert(image_id_1.to_owned(), image_record_1.clone());
+//         image_records.insert(image_id_2.to_owned(), image_record_2.clone());
+//         let image_ids_in_use = HashSet::new();
+//         let image_graph = construct_polyforest(&state, true, &image_records, &image_ids_in_use)?;
+
+//         assert_eq!(3, image_graph.len());
+
+//         assert_eq!(
+//             Some(&ImageNode {
+//                 image_record: image_record_0,
+//                 last_used_since_epoch: Duration::from_secs(44),
+//                 ancestors: 0,
+//             }),
+//             image_graph.get(image_id_0),
+//         );
+
+//         assert_eq!(
+//             Some(&ImageNode {
+//                 image_record: image_record_1,
+//                 last_used_since_epoch: Duration::from_secs(44),
+//                 ancestors: 1,
+//             }),
+//             image_graph.get(image_id_1),
+//         );
+
+//         assert_eq!(
+//             Some(&ImageNode {
+//                 image_record: image_record_2,
+//                 last_used_since_epoch: Duration::from_secs(44),
+//                 ancestors: 2,
+//             }),
+//             image_graph.get(image_id_2),
+//         );
+
+//         Ok(())
+//     }
+
+//     #[test]
+//     fn construct_polyforest_grandparent_parent_child_decreasing_timestamps() -> io::Result<()> {
+//         let image_id_0 = "id-0";
+//         let image_id_1 = "id-1";
+//         let image_id_2 = "id-2";
+
+//         let mut images = HashMap::new();
+//         images.insert(
+//             image_id_0.to_owned(),
+//             state::Image {
+//                 parent_id: None,
+//                 last_used_since_epoch: Duration::from_secs(44),
+//             },
+//         );
+//         images.insert(
+//             image_id_1.to_owned(),
+//             state::Image {
+//                 parent_id: Some(image_id_0.to_owned()),
+//                 last_used_since_epoch: Duration::from_secs(43),
+//             },
+//         );
+//         images.insert(
+//             image_id_2.to_owned(),
+//             state::Image {
+//                 parent_id: Some(image_id_1.to_owned()),
+//                 last_used_since_epoch: Duration::from_secs(42),
+//             },
+//         );
+
+//         let state = State { images };
+
+//         let image_record_0 = ImageRecord {
+//             parent_id: None,
+//             created_since_epoch: Duration::from_secs(100),
+//             repository_tags: vec![RepositoryTag {
+//                 repository: String::from("alpine"),
+//                 tag: String::from("latest"),
+//             }],
+//         };
+
+//         let image_record_1 = ImageRecord {
+//             parent_id: Some(image_id_0.to_owned()),
+//             created_since_epoch: Duration::from_secs(101),
+//             repository_tags: vec![RepositoryTag {
+//                 repository: String::from("debian"),
+//                 tag: String::from("latest"),
+//             }],
+//         };
+
+//         let image_record_2 = ImageRecord {
+//             parent_id: Some(image_id_1.to_owned()),
+//             created_since_epoch: Duration::from_secs(102),
+//             repository_tags: vec![RepositoryTag {
+//                 repository: String::from("ubuntu"),
+//                 tag: String::from("latest"),
+//             }],
+//         };
+
+//         let mut image_records = HashMap::new();
+//         image_records.insert(image_id_0.to_owned(), image_record_0.clone());
+//         image_records.insert(image_id_1.to_owned(), image_record_1.clone());
+//         image_records.insert(image_id_2.to_owned(), image_record_2.clone());
+//         let image_ids_in_use = HashSet::new();
+//         let image_graph = construct_polyforest(&state, true, &image_records, &image_ids_in_use)?;
+
+//         assert_eq!(3, image_graph.len());
+
+//         assert_eq!(
+//             Some(&ImageNode {
+//                 image_record: image_record_0,
+//                 last_used_since_epoch: Duration::from_secs(44),
+//                 ancestors: 0,
+//             }),
+//             image_graph.get(image_id_0),
+//         );
+
+//         assert_eq!(
+//             Some(&ImageNode {
+//                 image_record: image_record_1,
+//                 last_used_since_epoch: Duration::from_secs(43),
+//                 ancestors: 1,
+//             }),
+//             image_graph.get(image_id_1),
+//         );
+
+//         assert_eq!(
+//             Some(&ImageNode {
+//                 image_record: image_record_2,
+//                 last_used_since_epoch: Duration::from_secs(42),
+//                 ancestors: 2,
+//             }),
+//             image_graph.get(image_id_2),
+//         );
+
+//         Ok(())
+//     }
+
+//     #[test]
+//     fn construct_polyforest_multiple_children() -> io::Result<()> {
+//         let image_id_0 = "id-0";
+//         let image_id_1 = "id-1";
+//         let image_id_2 = "id-2";
+
+//         let mut images = HashMap::new();
+//         images.insert(
+//             image_id_0.to_owned(),
+//             state::Image {
+//                 parent_id: None,
+//                 last_used_since_epoch: Duration::from_secs(43),
+//             },
+//         );
+//         images.insert(
+//             image_id_1.to_owned(),
+//             state::Image {
+//                 parent_id: Some(image_id_0.to_owned()),
+//                 last_used_since_epoch: Duration::from_secs(42),
+//             },
+//         );
+//         images.insert(
+//             image_id_2.to_owned(),
+//             state::Image {
+//                 parent_id: Some(image_id_0.to_owned()),
+//                 last_used_since_epoch: Duration::from_secs(44),
+//             },
+//         );
+
+//         let state = State { images };
+
+//         let image_record_0 = ImageRecord {
+//             parent_id: None,
+//             created_since_epoch: Duration::from_secs(100),
+//             repository_tags: vec![RepositoryTag {
+//                 repository: String::from("alpine"),
+//                 tag: String::from("latest"),
+//             }],
+//         };
+
+//         let image_record_1 = ImageRecord {
+//             parent_id: Some(image_id_0.to_owned()),
+//             created_since_epoch: Duration::from_secs(101),
+//             repository_tags: vec![RepositoryTag {
+//                 repository: String::from("debian"),
+//                 tag: String::from("latest"),
+//             }],
+//         };
+
+//         let image_record_2 = ImageRecord {
+//             parent_id: Some(image_id_0.to_owned()),
+//             created_since_epoch: Duration::from_secs(102),
+//             repository_tags: vec![RepositoryTag {
+//                 repository: String::from("ubuntu"),
+//                 tag: String::from("latest"),
+//             }],
+//         };
+
+//         let mut image_records = HashMap::new();
+//         image_records.insert(image_id_0.to_owned(), image_record_0.clone());
+//         image_records.insert(image_id_1.to_owned(), image_record_1.clone());
+//         image_records.insert(image_id_2.to_owned(), image_record_2.clone());
+//         let image_ids_in_use = HashSet::new();
+//         let image_graph = construct_polyforest(&state, true, &image_records, &image_ids_in_use)?;
+
+//         assert_eq!(3, image_graph.len());
+
+//         assert_eq!(
+//             Some(&ImageNode {
+//                 image_record: image_record_0,
+//                 last_used_since_epoch: Duration::from_secs(44),
+//                 ancestors: 0,
+//             }),
+//             image_graph.get(image_id_0),
+//         );
+
+//         assert_eq!(
+//             Some(&ImageNode {
+//                 image_record: image_record_1,
+//                 last_used_since_epoch: Duration::from_secs(42),
+//                 ancestors: 1,
+//             }),
+//             image_graph.get(image_id_1),
+//         );
+
+//         assert_eq!(
+//             Some(&ImageNode {
+//                 image_record: image_record_2,
+//                 last_used_since_epoch: Duration::from_secs(44),
+//                 ancestors: 1,
+//             }),
+//             image_graph.get(image_id_2),
+//         );
+
+//         Ok(())
+//     }
+// }

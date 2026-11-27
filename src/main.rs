@@ -1,8 +1,9 @@
 mod format;
 mod run;
 mod state;
+mod util;
 
-use crate::{format::CodeStr, run::run};
+use crate::{format::CodeStr, run::Docker, run::Engine, run::Podman, run::run};
 use byte_unit::Byte;
 use chrono::Local;
 use clap::{ArgAction, Parser};
@@ -141,6 +142,14 @@ struct Cli {
         help = "Set the minimum age of images to consider for deletion"
     )]
     min_age: Option<String>,
+
+    #[arg(
+        short,
+        long,
+        value_name = "ENGINE",
+        help = "Specify a custom engine to use when interacting with the image store"
+    )]
+    engine: Option<String>,
 }
 
 // This struct represents the parsed command-line arguments.
@@ -149,6 +158,7 @@ pub struct Settings {
     keep: Option<RegexSet>,
     min_age: Option<Duration>,
     threshold: Threshold,
+    engine: Box<dyn Engine>,
 }
 
 // Set up the logger.
@@ -168,9 +178,11 @@ fn set_up_logging() {
 
             writeln!(
                 buf,
-                "{style}[{} {}]{style:#} {}",
+                "{style}[{} {} ({}:{})]{style:#} {}",
                 Local::now().format("%Y-%m-%d %H:%M:%S %:z"),
                 record.level(),
+                record.file().unwrap_or("unknown"),
+                record.line().unwrap_or(0),
                 record.args(),
             )
         })
@@ -218,11 +230,24 @@ fn settings() -> io::Result<Settings> {
     // Read the threshold.
     let threshold = Threshold::from_str(&cli.threshold)?;
 
+    let engine: Box<dyn Engine> = match cli.engine.as_deref() {
+        Some(value) => match value.to_lowercase().as_str() {
+            "docker" => Box::new(Docker::new()),
+            "podman" => Box::new(Podman::new()),
+            &_ => {
+                println!("Uknown engine type '{value}'");
+                exit(1);
+            }
+        },
+        None => Box::new(Docker::new()),
+    };
+
     Ok(Settings {
         deletion_chunk_size,
         keep,
         min_age,
         threshold,
+        engine,
     })
 }
 
