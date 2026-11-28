@@ -6,7 +6,7 @@ use crate::{
 use crate::{run_command, spawn_command};
 use byte_unit::{Byte, UnitType};
 use chrono::{DateTime, Utc};
-use log::{debug, error, info, trace};
+use log::{debug, error, info, trace, warn};
 use regex::RegexSet;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -49,7 +49,7 @@ pub trait Engine {
     fn read_events(
         &self,
         destructors: &Arc<Mutex<Vec<Box<dyn FnOnce() + Send>>>>,
-    ) -> Box<dyn Iterator<Item = DockerEvent> + '_>;
+    ) -> Box<dyn Iterator<Item = Event> + '_>;
     fn image_id(&self, image: &str) -> io::Result<String>;
 }
 
@@ -338,7 +338,7 @@ impl Engine for Docker {
     fn delete_image(&self, image: &str) -> io::Result<()> {
         info!("Deleting image {}\u{2026}", image.code_str());
 
-        let mut child = spawn_command!("docker", "image", "rm", "--force", "--no-prune")?;
+        let mut child = spawn_command!("docker", "image", "rm", "--force", "--no-prune", image)?;
 
         // Ensure the command succeeded.
         if !child.wait()?.success() {
@@ -354,7 +354,7 @@ impl Engine for Docker {
     fn read_events(
         &self,
         destructors: &Arc<Mutex<Vec<Box<dyn FnOnce() + Send>>>>,
-    ) -> Box<dyn Iterator<Item = DockerEvent> + '_> {
+    ) -> Box<dyn Iterator<Item = Event> + '_> {
         // Spawn `docker system events --format '{{json .}}'`.
         let mut child =
             spawn_command!("docker", "system", "events", "--format", "{{json .}}").unwrap();
@@ -382,7 +382,14 @@ impl Engine for Docker {
             match serde_json::from_str::<DockerEvent>(&line) {
                 Ok(event) => {
                     trace!("Parsed as: {}", format!("{event:?}").code_str());
-                    Some(event)
+                    let cid = event.actor.id.clone();
+                    let image_name = cid.as_str();
+                    Some(Event {
+                        r#type: event.r#type,
+                        action: event.action,
+                        actor: event.actor,
+                        id: self.image_id(image_name).unwrap(),
+                    })
                 }
                 Err(error) => {
                     trace!("Skipping due to: {error}");
@@ -566,6 +573,7 @@ impl Engine for Podman {
 
         debug!("Running command: {}", command);
         let container_ids_output = cmd.output()?;
+        debug!("output: {:?}", container_ids_output);
 
         // Ensure the command succeeded.
         if !container_ids_output.status.success() {
@@ -594,7 +602,7 @@ impl Engine for Podman {
         let mut image_ids = HashSet::new();
         for chunk in container_ids.chunks(CONTAINER_IDS_CHUNK_SIZE) {
             // Query Docker for the image IDs for this chunk.
-            let image_ids_output = Command::new("docker")
+            let image_ids_output = Command::new("podman")
                 .args(
                     ["container", "inspect", "--format", "{{.Image}}"]
                         .iter()
@@ -680,15 +688,25 @@ impl Engine for Podman {
         info!("Deleting image {}\u{2026}", image.code_str());
         error!("podman prune is not a good thing!");
 
-        let mut child = spawn_command!("podman", "image", "rm", "--force", "--no-prune")?;
+        let mut child = spawn_command!("podman", "image", "rm", "--no-prune", image)?;
 
         // Ensure the command succeeded.
         if !child.wait()?.success() {
+            error!("Unable to delete image {}.", image.code_str());
             return Err(io::Error::other(format!(
                 "Unable to delete image {}.",
                 image.code_str(),
             )));
         }
+
+        let space = self.space_usage()?;
+        info!(
+            "Docker images are currently using {}",
+            space
+                .get_appropriate_unit(UnitType::Decimal)
+                .to_string()
+                .code_str(),
+        );
 
         Ok(())
     }
@@ -696,7 +714,7 @@ impl Engine for Podman {
     fn read_events(
         &self,
         destructors: &Arc<Mutex<Vec<Box<dyn FnOnce() + Send>>>>,
-    ) -> Box<dyn Iterator<Item = DockerEvent> + '_> {
+    ) -> Box<dyn Iterator<Item = Event> + '_> {
         // Spawn `docker system events --format '{{json .}}'`.
         let mut child =
             spawn_command!("podman", "system", "events", "--format", "{{json .}}").unwrap();
@@ -723,21 +741,83 @@ impl Engine for Podman {
 
             trace!("Incoming event: {}", line.code_str());
 
-            match serde_json::from_str::<PodmanEvent>(&line) {
-                Ok(event) => {
-                    debug!("Parsed as: {}", format!("{event:?}").code_str());
-                    trace!("Parsed as: {}", format!("{event:?}").code_str());
-                    Some(DockerEvent {
-                        r#type: event.r#type,
-                        action: event.status,
-                        actor: DockerEventActor {
-                            id: event.name.clone(),
-                            attributes: DockerEventActorAttributes {
-                                image: Some(event.name),
-                            },
-                        },
-                    })
-                }
+            #[derive(Deserialize, Serialize, Debug)]
+            struct Status {
+                #[serde(rename = "Status")]
+                status: String,
+            }
+
+            match serde_json::from_str::<Status>(&line) {
+                Ok(status) => match status.status.as_str() {
+                    // "remove" => match serde_json::from_str::<PodmanRemoveEvent>(&line) {
+                    //     Ok(event) => {
+                    //         debug!("Parsed as: {}", format!("{event:?}").code_str());
+                    //         trace!("Parsed as: {}", format!("{event:?}").code_str());
+                    //         let name = String::from("unknown");
+                    //         Some(DockerEvent {
+                    //             r#type: event.r#type,
+                    //             action: event.status,
+                    //             actor: DockerEventActor {
+                    //                 id: name.clone(),
+                    //                 attributes: DockerEventActorAttributes { image: Some(name) },
+                    //             },
+                    //         })
+                    //     }
+                    //     Err(error) => {
+                    //         debug!("Skipping due to: {error}");
+                    //         trace!("Skipping due to: {error}");
+                    //         None
+                    //     }
+                    // },
+                    "pull" | "untag" => match serde_json::from_str::<PodmanPullEvent>(&line) {
+                        Ok(event) => {
+                            debug!("Parsed as: {}", format!("{event:?}").code_str());
+                            trace!("Parsed as: {}", format!("{event:?}").code_str());
+                            Some(Event {
+                                r#type: event.r#type,
+                                action: event.status,
+                                actor: DockerEventActor {
+                                    id: event.name.clone(),
+                                    attributes: DockerEventActorAttributes {
+                                        image: Some(event.name),
+                                    },
+                                },
+                                id: event.id,
+                            })
+                        }
+                        Err(error) => {
+                            debug!("Skipping due to: {error}");
+                            trace!("Skipping due to: {error}");
+                            None
+                        }
+                    },
+                    "build" => match serde_json::from_str::<PodmanCreateEvent>(&line) {
+                        Ok(event) => {
+                            debug!("Parsed as: {}", format!("{event:?}").code_str());
+                            trace!("Parsed as: {}", format!("{event:?}").code_str());
+                            Some(Event {
+                                r#type: event.r#type,
+                                action: String::from("create"),
+                                actor: DockerEventActor {
+                                    id: event.name.clone(),
+                                    attributes: DockerEventActorAttributes {
+                                        image: Some(event.name.clone()),
+                                    },
+                                },
+                                id: event.name,
+                            })
+                        }
+                        Err(error) => {
+                            debug!("Skipping due to: {error}");
+                            trace!("Skipping due to: {error}");
+                            None
+                        }
+                    },
+                    other => {
+                        warn!("Skipping event with type {other}");
+                        None
+                    }
+                },
                 Err(error) => {
                     debug!("Skipping due to: {error}");
                     trace!("Skipping due to: {error}");
@@ -798,7 +878,7 @@ struct DockerEventActorAttributes {
 
 // A Docker event (a line of output from `docker system events --format '{{json .}}'`)
 #[derive(Deserialize, Serialize, Debug)]
-pub struct PodmanEvent {
+pub struct PodmanPullEvent {
     #[serde(rename = "Type")]
     r#type: String,
 
@@ -811,6 +891,40 @@ pub struct PodmanEvent {
     #[serde(rename = "Name")]
     name: String,
 }
+
+// A Docker event (a line of output from `docker system events --format '{{json .}}'`)
+#[derive(Deserialize, Serialize, Debug)]
+pub struct PodmanCreateEvent {
+    #[serde(rename = "Type")]
+    r#type: String,
+
+    #[serde(rename = "Name")]
+    name: String,
+}
+
+#[derive(Debug)]
+pub struct Event {
+    r#type: String,
+
+    action: String,
+
+    actor: DockerEventActor,
+
+    id: String,
+}
+
+// A Docker event (a line of output from `docker system events --format '{{json .}}'`)
+// #[derive(Deserialize, Serialize, Debug)]
+// pub struct PodmanRemoveEvent {
+//     #[serde(rename = "Type")]
+//     r#type: String,
+
+//     #[serde(rename = "Status")]
+//     status: String,
+
+//     #[serde(rename = "ID")]
+//     id: String,
+// }
 
 // A line of output from `docker system df --format '{{json .}}'`
 #[derive(Deserialize, Serialize, Debug)]
@@ -1375,6 +1489,12 @@ pub fn run(
     let mut image_id_cache = ImageIdCache::new();
 
     for event in settings.engine.read_events(destructors) {
+        if event.action == "untag" {
+            // since delete don't increase the image space usage we don't care about them
+            info!("got untag event");
+            info!("{:?}", settings.engine.space_usage());
+            continue;
+        }
         // Get the ID of the image.
         let image_reference = if event.r#type == "container" {
             if let Some(image_name) = event.actor.attributes.image {
@@ -1392,10 +1512,12 @@ pub fn run(
         let image_id_result = if event.r#type == "image" {
             // Image events can change what references point to, so they invalidate the cache.
             image_id_cache.clear();
-            settings.engine.image_id(&image_reference)
+            //settings.engine.image_id(&image_reference)
+            Ok(event.id)
         } else {
             image_id_cache.get(&image_reference, Instant::now(), |image| {
                 settings.engine.image_id(image)
+                //Ok(event.id)
             })
         };
         let image_id = match image_id_result {

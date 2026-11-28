@@ -14,7 +14,9 @@ macro_rules! run_command {
 
         debug!("Running command: {}", command);
 
-        cmd.output()
+        let output = cmd.output();
+        debug!("Output: {:?}", output);
+        output
     }};
 }
 
