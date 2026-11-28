@@ -793,6 +793,33 @@ impl Engine for Podman {
                             None
                         }
                     },
+                    "start" | "died" => match serde_json::from_str::<PodmanRunEvent>(&line) {
+                        Ok(event) => {
+                            debug!("Parsed as: {}", format!("{event:?}").code_str());
+                            trace!("Parsed as: {}", format!("{event:?}").code_str());
+                            let id = self.image_id(&event.image).unwrap();
+                            let mut action = event.status;
+                            if action == String::from("died") {
+                                action = String::from("die");
+                            }
+                            Some(Event {
+                                r#type: event.r#type,
+                                action: action,
+                                actor: DockerEventActor {
+                                    id: id.clone(),
+                                    attributes: DockerEventActorAttributes {
+                                        image: Some(id.clone()),
+                                    },
+                                },
+                                id: id.clone(),
+                            })
+                        }
+                        Err(error) => {
+                            debug!("Skipping due to: {error}");
+                            trace!("Skipping due to: {error}");
+                            None
+                        }
+                    },
                     "build" => match serde_json::from_str::<PodmanCreateEvent>(&line) {
                         Ok(event) => {
                             debug!("Parsed as: {}", format!("{event:?}").code_str());
@@ -892,6 +919,18 @@ pub struct PodmanPullEvent {
 
     #[serde(rename = "Name")]
     name: String,
+}
+
+#[derive(Deserialize, Serialize, Debug)]
+pub struct PodmanRunEvent {
+    #[serde(rename = "Type")]
+    r#type: String,
+
+    #[serde(rename = "Status")]
+    status: String,
+
+    #[serde(rename = "Image")]
+    image: String,
 }
 
 // A Docker event (a line of output from `docker system events --format '{{json .}}'`)
@@ -1499,12 +1538,7 @@ pub fn run(
         }
         // Get the ID of the image.
         let image_reference = if event.r#type == "container" {
-            if let Some(image_name) = event.actor.attributes.image {
-                image_name
-            } else {
-                trace!("Skipping due to irrelevance.");
-                continue;
-            }
+            event.id.clone()
         } else if event.r#type == "image" {
             event.actor.id
         } else {
@@ -1517,9 +1551,9 @@ pub fn run(
             //settings.engine.image_id(&image_reference)
             Ok(event.id)
         } else {
-            image_id_cache.get(&image_reference, Instant::now(), |image| {
-                settings.engine.image_id(image)
-                //Ok(event.id)
+            image_id_cache.get(&image_reference, Instant::now(), |_image| {
+                // settings.engine.image_id(image)
+                Ok(event.id)
             })
         };
         let image_id = match image_id_result {
