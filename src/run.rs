@@ -487,57 +487,59 @@ impl Engine for Podman {
     }
 
     // Get the ID of the parent of an image (if the parent exists), querying Docker if necessary.
-    fn parent_id(&self, state: &State, image_id: &str) -> io::Result<Option<String>> {
-        // If we already know the parent, just return it.
-        if let Some(image) = state.images.get(image_id) {
-            return Ok(image.parent_id.clone());
-        }
+    fn parent_id(&self, _state: &State, _image_id: &str) -> io::Result<Option<String>> {
+        // no need for parent shit in podman
+        return Ok(None);
+        // // If we already know the parent, just return it.
+        // if let Some(image) = state.images.get(image_id) {
+        //     return Ok(image.parent_id.clone());
+        // }
 
-        let output = run_command!(
-            "podman",
-            "image",
-            "inspect",
-            "--format",
-            "{{.Parent}}",
-            image_id
-        )?;
+        // let output = run_command!(
+        //     "podman",
+        //     "image",
+        //     "inspect",
+        //     "--format",
+        //     "{{.Parent}}",
+        //     image_id
+        // )?;
 
-        // Ensure the command succeeded.
-        if !output.status.success() {
-            // [tag:missing_parent_behavior] When the image doesn't have a
-            // `Parent`, Docker Engine API v1.52 (which ships with Docker Engine
-            // v29.0) and higher omit it. Previous versions return empty string.
-            if let Ok(output_err) = String::from_utf8(output.stderr) {
-                if output_err.contains("map has no entry for key \"Parent\"") {
-                    return Ok(None);
-                }
+        // // Ensure the command succeeded.
+        // if !output.status.success() {
+        //     // [tag:missing_parent_behavior] When the image doesn't have a
+        //     // `Parent`, Docker Engine API v1.52 (which ships with Docker Engine
+        //     // v29.0) and higher omit it. Previous versions return empty string.
+        //     if let Ok(output_err) = String::from_utf8(output.stderr) {
+        //         if output_err.contains("map has no entry for key \"Parent\"") {
+        //             return Ok(None);
+        //         }
 
-                return Err(io::Error::other(format!(
-                    "{}Unable to determine ID of the parent of image {}.",
-                    output_err,
-                    image_id.code_str(),
-                )));
-            }
+        //         return Err(io::Error::other(format!(
+        //             "{}Unable to determine ID of the parent of image {}.",
+        //             output_err,
+        //             image_id.code_str(),
+        //         )));
+        //     }
 
-            return Err(io::Error::other(format!(
-                "Unable to determine ID of the parent of image {}.",
-                image_id.code_str(),
-            )));
-        }
+        //     return Err(io::Error::other(format!(
+        //         "Unable to determine ID of the parent of image {}.",
+        //         image_id.code_str(),
+        //     )));
+        // }
 
-        // Interpret the output bytes as UTF-8 and trim any leading/trailing whitespace.
-        String::from_utf8(output.stdout)
-            .map(|output| {
-                let trimmed_output = output.trim();
+        // // Interpret the output bytes as UTF-8 and trim any leading/trailing whitespace.
+        // String::from_utf8(output.stdout)
+        //     .map(|output| {
+        //         let trimmed_output = output.trim();
 
-                // [ref:missing_parent_behavior] Does the image even have a parent?
-                if trimmed_output.is_empty() {
-                    None
-                } else {
-                    Some(trimmed_output.to_owned())
-                }
-            })
-            .map_err(io::Error::other)
+        //         // [ref:missing_parent_behavior] Does the image even have a parent?
+        //         if trimmed_output.is_empty() {
+        //             None
+        //         } else {
+        //             Some(trimmed_output.to_owned())
+        //         }
+        //     })
+        //     .map_err(io::Error::other)
     }
 
     fn image_ids_in_use(&self) -> io::Result<HashSet<String>> {
