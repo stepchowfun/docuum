@@ -17,6 +17,7 @@ use std::{
     process::{Command, Stdio},
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    vec,
 };
 
 #[cfg(target_os = "linux")]
@@ -284,7 +285,7 @@ pub struct Podman {
 impl Docker {
     pub fn new(cmd: String) -> Docker {
         Docker {
-            cmd: shell_words::split(&cmd.to_string()).unwrap(),
+            cmd: shell_words::split(&cmd.to_string()).unwrap_or(vec![String::from("docker")]),
         }
     }
 }
@@ -292,7 +293,7 @@ impl Docker {
 impl Podman {
     pub fn new(cmd: String) -> Podman {
         Podman {
-            cmd: shell_words::split(&cmd.to_string()).unwrap(),
+            cmd: shell_words::split(&cmd.to_string()).unwrap_or(vec![String::from("podman")]),
         }
     }
 }
@@ -393,11 +394,16 @@ impl Engine for Docker {
         destructors: &Arc<Mutex<Vec<Box<dyn FnOnce() + Send>>>>,
     ) -> Box<dyn Iterator<Item = Event> + '_> {
         // Spawn `docker system events --format '{{json .}}'`.
-        let mut child =
-            spawn_command!("docker", "system", "events", "--format", "{{json .}}").unwrap();
+        let mut child = spawn_command!("docker", "system", "events", "--format", "{{json .}}")
+            .expect("Failed to spawn docker event listener");
 
         // Buffer the data as we read it line-by-line. The `unwrap` is safe due to [ref:stdout].
-        let reader = BufReader::new(child.stdout.take().unwrap());
+        let reader = BufReader::new(
+            child
+                .stdout
+                .take()
+                .expect("Failed to read docker event listener's stdout"),
+        );
 
         // When this run is done (e.g., due to an error) or when a termination signal is received, kill
         // the child process.
@@ -412,7 +418,8 @@ impl Engine for Docker {
         info!("Listening for Docker events\u{2026}");
 
         Box::new(reader.lines().filter_map(|line_option| {
-            let line = line_option.unwrap();
+            let line =
+                line_option.expect("Failed to read line from docker event listener's stdout");
 
             trace!("Incoming event: {}", line.code_str());
 
@@ -425,7 +432,10 @@ impl Engine for Docker {
                         r#type: event.r#type,
                         action: event.action,
                         actor: event.actor,
-                        id: self.image_id(image_name).unwrap(),
+                        id: self.image_id(image_name).expect(
+                            &format!("failed to figure out image id for image {image_name}")
+                                .to_string(),
+                        ),
                     })
                 }
                 Err(error) => {
@@ -537,11 +547,16 @@ impl Engine for Podman {
         destructors: &Arc<Mutex<Vec<Box<dyn FnOnce() + Send>>>>,
     ) -> Box<dyn Iterator<Item = Event> + '_> {
         // Spawn `docker system events --format '{{json .}}'`.
-        let mut child =
-            spawn_command!("podman", "system", "events", "--format", "{{json .}}").unwrap();
+        let mut child = spawn_command!("podman", "system", "events", "--format", "{{json .}}")
+            .expect("Failed to spawn podman event listener");
 
         // Buffer the data as we read it line-by-line. The `unwrap` is safe due to [ref:stdout].
-        let reader = BufReader::new(child.stdout.take().unwrap());
+        let reader = BufReader::new(
+            child
+                .stdout
+                .take()
+                .expect("Failed to read podman event listener"),
+        );
 
         // When this run is done (e.g., due to an error) or when a termination signal is received, kill
         // the child process.
@@ -556,7 +571,8 @@ impl Engine for Podman {
         info!("Listening for Podman events\u{2026}");
 
         Box::new(reader.lines().filter_map(|line_option| {
-            let line = line_option.unwrap();
+            let line =
+                line_option.expect("Failed to read line from podman event listener's stdout");
 
             debug!("Incoming event: {}", line.code_str());
 
@@ -618,7 +634,10 @@ impl Engine for Podman {
                         Ok(event) => {
                             debug!("Parsed as: {}", format!("{event:?}").code_str());
                             trace!("Parsed as: {}", format!("{event:?}").code_str());
-                            let id = self.image_id(&event.image).unwrap();
+                            let id = self.image_id(&event.image).expect(
+                                &format!("failed to figure out image id for image {}", event.image)
+                                    .to_string(),
+                            );
                             let mut action = event.status;
                             if action == String::from("died") {
                                 action = String::from("die");
