@@ -147,9 +147,17 @@ struct Cli {
         short,
         long,
         value_name = "ENGINE",
-        help = "Specify a custom engine to use when interacting with the image store"
+        help = "Specify an engine to use when interacting with the image store. When unspecified, Docuum will attempt to figure out which one is installed."
     )]
     engine: Option<String>,
+
+    #[arg(
+        short,
+        long,
+        value_name = "CMD",
+        help = "Specify a custom command to use when interacting with the image store (i.e. using `sudo podman` rather than `podman`)"
+    )]
+    cmd: Option<String>,
 }
 
 // This struct represents the parsed command-line arguments.
@@ -232,14 +240,29 @@ fn settings() -> io::Result<Settings> {
 
     let engine: Box<dyn Engine> = match cli.engine.as_deref() {
         Some(value) => match value.to_lowercase().as_str() {
-            "docker" => Box::new(Docker::new()),
-            "podman" => Box::new(Podman::new()),
+            "docker" => Box::new(Docker::new(cli.cmd.unwrap_or(String::from("docker")))),
+            "podman" => Box::new(Podman::new(cli.cmd.unwrap_or(String::from("podman")))),
             &_ => {
                 println!("Uknown engine type '{value}'");
                 exit(1);
             }
         },
-        None => Box::new(Docker::new()),
+        None => {
+            if run_command!(vec!["docker"], "--version")
+                .map(|output| output.status.success())
+                .unwrap_or(false)
+            {
+                Box::new(Docker::new(cli.cmd.unwrap_or(String::from("docker"))))
+            } else if run_command!(vec!["podman"], "--version")
+                .map(|output| output.status.success())
+                .unwrap_or(false)
+            {
+                Box::new(Podman::new(cli.cmd.unwrap_or(String::from("podman"))))
+            } else {
+                println!("can find neither `docker` nor `podman` on this system.");
+                exit(1);
+            }
+        }
     };
 
     Ok(Settings {
