@@ -109,6 +109,10 @@ pub trait Engine {
             .map_err(io::Error::other)
     }
 
+    fn normalize_image_id(&self, id: &str) -> Option<String> {
+        Some(id.to_string())
+    }
+
     // Query Docker for all the images.
     fn list_image_records(&self, state: &State) -> io::Result<HashMap<String, ImageRecord>> {
         // Get the IDs and creation timestamps of all the images.
@@ -146,13 +150,17 @@ pub trait Engine {
                     tag: tag.to_owned(),
                 };
 
-                match image_records.entry(id.to_owned()) {
+                let normal_id = self
+                    .normalize_image_id(id)
+                    .expect(&format!("Could not normalize id {id}").to_string());
+
+                match image_records.entry(normal_id.to_owned()) {
                     Entry::Occupied(mut entry) => {
                         (entry.get_mut()).repository_tags.push(repository_tag);
                     }
                     Entry::Vacant(entry) => {
                         entry.insert(ImageRecord {
-                            parent_id: self.parent_id(state, id)?,
+                            parent_id: self.parent_id(state, normal_id.as_str())?,
                             created_since_epoch: parse_docker_date(date_str)?,
                             repository_tags: vec![repository_tag],
                         });
@@ -401,6 +409,15 @@ impl Engine for Docker {
                 }
             })
             .map_err(io::Error::other)
+    }
+
+    fn normalize_image_id(&self, id: &str) -> Option<String> {
+        let id = id.trim();
+        let hash = id.strip_prefix("sha256:").unwrap_or(id);
+        if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        Some(format!("sha256:{}", hash.to_ascii_lowercase()))
     }
 
     // Delete a Docker image.
