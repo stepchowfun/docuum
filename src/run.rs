@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     cmp::max,
     collections::{HashMap, HashSet, hash_map::Entry},
-    io::{self, BufRead, BufReader},
+    io::{self, BufRead, BufReader, Error, ErrorKind},
     ops::Deref,
     process::{Command, Stdio, exit},
     sync::{Arc, Mutex},
@@ -77,6 +77,7 @@ pub trait Engine {
     fn get_uninspectable_container_statuses(&self) -> &'static [&'static str];
     fn get_container_statuses(&self) -> &'static [&'static str];
     fn get_cmd(&self) -> &Vec<String>;
+    fn get_root(&self) -> String;
     fn parent_id(&self, state: &State, image_id: &str) -> io::Result<Option<String>>;
     fn delete_image(&self, image: &str) -> io::Result<()>;
     fn read_events(
@@ -165,7 +166,7 @@ pub trait Engine {
 
                 let normal_id = self
                     .normalize_image_id(id)
-                    .expect(&format!("Could not normalize id {id}").to_string());
+                    .ok_or_else(|| Error::new(ErrorKind::InvalidData, "Invalid image ID"))?;
 
                 match image_records.entry(normal_id.to_owned()) {
                     Entry::Occupied(mut entry) => {
@@ -365,6 +366,9 @@ impl Engine for Docker {
         return &self.cmd;
     }
 
+    fn get_root(&self) -> String {
+        String::from("{{.DockerRootDir}}")
+    }
     // Get the ID of the parent of an image (if the parent exists), querying Docker if necessary.
     fn parent_id(&self, state: &State, image_id: &str) -> io::Result<Option<String>> {
         // If we already know the parent, just return it.
@@ -525,7 +529,9 @@ impl Engine for Podman {
     fn get_cmd(&self) -> &Vec<String> {
         return &self.cmd;
     }
-
+    fn get_root(&self) -> String {
+        String::from("{{.Store.GraphRoot}}")
+    }
     // Get the ID of the parent of an image (if the parent exists), querying Docker if necessary.
     fn parent_id(&self, _state: &State, _image_id: &str) -> io::Result<Option<String>> {
         // no need for parent shit in podman
@@ -959,7 +965,7 @@ fn docker_root_dir(engine: &dyn Engine) -> io::Result<PathBuf> {
         "system",
         "info",
         "--format",
-        "{{.DockerRootDir}}"
+        &engine.get_root(),
     )?;
 
     // Ensure the command succeeded.
