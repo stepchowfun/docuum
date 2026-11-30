@@ -239,6 +239,22 @@ fn settings() -> io::Result<Settings> {
     // Read the threshold.
     let threshold = Threshold::from_str(&cli.threshold)?;
 
+    if let Some(command) = cli.cmd.as_deref() {
+        let parts = shell_words::split(command).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Invalid --cmd. {error}"),
+            )
+        })?;
+
+        if parts.first().is_none_or(String::is_empty) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--cmd must include an executable",
+            ));
+        }
+    }
+
     let engine = new_engine(cli.engine.clone(), cli.cmd.clone());
 
     Ok(Settings {
