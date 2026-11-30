@@ -468,19 +468,43 @@ impl Engine for Docker {
 
             trace!("Incoming event: {}", line.code_str());
 
+            // A Docker event (a line of output from `docker system events --format '{{json .}}'`)
+            #[derive(Deserialize, Serialize, Debug)]
+            pub struct Image {
+                #[serde(rename = "Image")]
+                image: String,
+            }
+
             match serde_json::from_str::<DockerEvent>(&line) {
                 Ok(event) => {
-                    trace!("Parsed as: {}", format!("{event:?}").code_str());
                     let cid = event.actor.id.clone();
                     let image_name = cid.as_str();
+                    let image_id = match event.r#type.as_str() {
+                        "image" => self.image_id(image_name).expect(
+                            &format!("failed to figure out image id for image {image_name}")
+                                .to_string(),
+                        ),
+                        "container" => {
+                            let image_name = serde_json::from_str::<Image>(&line)
+                                .expect("Failed serdeing Docker container event for image")
+                                .image;
+                            self.image_id(image_name.as_str()).expect(
+                                &format!("failed to figure out image id for image {image_name}")
+                                    .to_string(),
+                            )
+                        }
+                        _ => {
+                            trace!("Skipping event due to irrelevance.");
+                            String::new()
+                        }
+                    };
+                    trace!("Parsed as: {}", format!("{event:?}").code_str());
+
                     Some(Event {
                         r#type: event.r#type,
                         action: event.action,
                         actor: event.actor,
-                        id: self.image_id(image_name).expect(
-                            &format!("failed to figure out image id for image {image_name}")
-                                .to_string(),
-                        ),
+                        id: image_id,
                     })
                 }
                 Err(error) => {
