@@ -104,9 +104,17 @@ pub trait Engine {
         }
 
         // Interpret the output bytes as UTF-8 and trim any leading/trailing whitespace.
-        String::from_utf8(output.stdout)
-            .map(|output| output.trim().to_owned())
-            .map_err(io::Error::other)
+        let id = self
+            .normalize_image_id(
+                String::from_utf8(output.stdout)
+                    .map(|output| output.trim().to_owned())
+                    .map_err(io::Error::other)
+                    .expect("can't normalize id")
+                    .as_str(),
+            )
+            .expect("can't normalize id");
+
+        Ok(id)
     }
 
     fn normalize_image_id(&self, id: &str) -> Option<String> {
@@ -577,7 +585,6 @@ impl Engine for Podman {
     // Delete a Docker image.
     fn delete_image(&self, image: &str) -> io::Result<()> {
         info!("Deleting image {}\u{2026}", image.code_str());
-        error!("podman prune is not a good thing!");
 
         let mut child = spawn_command!(self.get_cmd(), "image", "rm", "--no-prune", image)?;
 
@@ -1002,6 +1009,9 @@ fn touch_image(
     verbose: bool,
     engine: &dyn Engine,
 ) -> io::Result<Touch> {
+    let image_id = engine
+        .normalize_image_id(image_id)
+        .expect(format!("could not normalize id {}", image_id).as_str());
     // Get the current timestamp.
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1013,7 +1023,7 @@ fn touch_image(
 
     // Leave recent timestamps alone so the state doesn't need to be persisted for every event. A
     // timestamp in the future (e.g., due to the clock moving backward) is always replaced.
-    if let Some(image) = state.images.get(image_id)
+    if let Some(image) = state.images.get(&image_id)
         && now
             .checked_sub(image.last_used_since_epoch)
             .is_some_and(|elapsed| elapsed < LAST_USED_GRANULARITY)
@@ -1042,7 +1052,7 @@ fn touch_image(
     let previous = state.images.insert(
         image_id.to_owned(),
         state::Image {
-            parent_id: engine.parent_id(state, image_id)?,
+            parent_id: engine.parent_id(state, image_id.as_str())?,
             last_used_since_epoch: now,
         },
     );
