@@ -322,6 +322,13 @@ pub trait Engine {
                     if let Ok(space_record) = serde_json::from_str::<SpaceRecord>(line) {
                         // Return early if we found the record we're looking for.
                         if space_record.r#type == "Images" {
+                            // Podman reports the exact byte count alongside the formatted size.
+                            if let Some(raw_size) = space_record.raw_size
+                                && let Ok(bytes) = u64::try_from(raw_size)
+                            {
+                                return Ok(Byte::from(bytes));
+                            }
+
                             return Byte::parse_str(&space_record.size, true).map_err(|_| {
                                 io::Error::other(format!(
                                     "Unable to parse {} from {}.",
@@ -1063,6 +1070,9 @@ struct SpaceRecord {
 
     #[serde(rename = "Size")]
     size: String,
+
+    #[serde(rename = "RawSize")]
+    raw_size: Option<i64>,
 }
 
 // Each image may be associated with multiple of these repository-tag pairs. Docker will always
