@@ -213,6 +213,12 @@ fn settings() -> io::Result<Settings> {
 
     // Determine how many images to delete at once.
     let deletion_chunk_size = cli.deletion_chunk_size;
+    if deletion_chunk_size == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--deletion-chunk-size must be at least 1",
+        ));
+    }
 
     // Determine what images need to be preserved at all costs.
     let keep = if cli.keep.is_empty() {
