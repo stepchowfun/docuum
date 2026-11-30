@@ -477,7 +477,7 @@ impl Engine for Docker {
             let line =
                 line_option.expect("Failed to read line from docker event listener's stdout");
 
-            trace!("Incoming event: {}", line.code_str());
+            error!("Incoming event: {}", line.code_str());
 
             match serde_json::from_str::<DockerEvent>(&line) {
                 Ok(event) => {
@@ -485,16 +485,22 @@ impl Engine for Docker {
                         trace!("Dropped due to irrelevance.");
                         return None;
                     }
-                    let mut cid = event.actor.id.clone();
-                    if event.r#type == "container" {
-                        let image = event.actor.attributes.image.clone();
-                        cid =
-                            image.expect(format!("can't find image for container {}", cid).as_str())
-                    }
-                    let image_name = cid.as_str();
-                    let image_id = self
-                        .image_id(image_name)
-                        .expect(format!("can't find image id for '{image_name}'").as_str());
+                    error!("event {:#?}", event);
+                    let image_id = if event.action == "untag" || event.action == "delete" {
+                        event.actor.id.clone()
+                    } else {
+                        let mut cid = event.actor.id.clone();
+                        if event.r#type == "container" {
+                            let image = event.actor.attributes.image.clone();
+                            cid = image
+                                .expect(format!("can't find image for container {}", cid).as_str())
+                        }
+                        let image_name = cid.as_str();
+                        error!("FUCK");
+                        self.image_id(image_name)
+                            .expect(format!("can't find image id for '{image_name}'").as_str())
+                    };
+
                     trace!("Parsed as: {}", format!("{event:?}").code_str());
 
                     Some(Event {
