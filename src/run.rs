@@ -674,7 +674,7 @@ impl Engine for Podman {
                     //         None
                     //     }
                     // },
-                    "pull" | "untag" | "push" => {
+                    "pull" | "untag" | "push" | "loadfromarchive" => {
                         match serde_json::from_str::<PodmanImageEvent>(&line) {
                             Ok(event) => {
                                 debug!("Parsed as: {}", format!("{event:?}").code_str());
