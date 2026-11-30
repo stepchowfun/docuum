@@ -339,7 +339,11 @@ pub trait Engine {
             })
     }
 
-    fn container_image_id(&self, container_id: &str) -> io::Result<String> {
+    fn container_image_id(
+        &self,
+        container_id: &str,
+        event_image: Option<&str>,
+    ) -> io::Result<String> {
         let output = run_command!(
             self.get_cmd(),
             "container",
@@ -350,6 +354,11 @@ pub trait Engine {
         )?;
 
         if !output.status.success() {
+            // Exit events can outlive an automatically removed container.
+            if let Some(image) = event_image.filter(|image| !image.is_empty()) {
+                return self.image_id(image);
+            }
+
             return Err(io::Error::other(format!(
                 "Unable to inspect container {container_id} ({}).",
                 output.status,
@@ -532,7 +541,10 @@ impl Engine for Docker {
                         return None;
                     }
                     let image_id = if event.r#type == "container" {
-                        match self.container_image_id(&event.actor.id) {
+                        match self.container_image_id(
+                            &event.actor.id,
+                            event.actor.attributes.image.as_deref(),
+                        ) {
                             Ok(id) => id,
                             Err(error) => {
                                 debug!("Skipping event for container {}. {error}", event.actor.id);
@@ -810,7 +822,9 @@ impl Podman {
                             }
                             debug!("Parsed as: {}", format!("{event:?}").code_str());
                             trace!("Parsed as: {}", format!("{event:?}").code_str());
-                            let id = match self.container_image_id(&event.id) {
+                            let id = match self
+                                .container_image_id(&event.id, event.image.as_deref())
+                            {
                                 Ok(id) => id,
                                 Err(error) => {
                                     debug!("Skipping event for container {}. {error}", event.id);
@@ -939,6 +953,9 @@ pub struct PodmanContainerEvent {
 
     #[serde(rename = "ID")]
     id: String,
+
+    #[serde(rename = "Image")]
+    image: Option<String>,
 }
 
 // A Docker event (a line of output from `docker system events --format '{{json .}}'`)
