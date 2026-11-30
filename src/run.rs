@@ -479,36 +479,22 @@ impl Engine for Docker {
 
             trace!("Incoming event: {}", line.code_str());
 
-            // A Docker event (a line of output from `docker system events --format '{{json .}}'`)
-            #[derive(Deserialize, Serialize, Debug)]
-            pub struct Image {
-                #[serde(rename = "Image")]
-                image: String,
-            }
-
             match serde_json::from_str::<DockerEvent>(&line) {
                 Ok(event) => {
-                    let cid = event.actor.id.clone();
+                    if event.r#type != "container" && event.r#type != "image" {
+                        trace!("Dropped due to irrelevance.");
+                        return None;
+                    }
+                    let mut cid = event.actor.id.clone();
+                    if event.r#type == "container" {
+                        let image = event.actor.attributes.image.clone();
+                        cid =
+                            image.expect(format!("can't find image for container {}", cid).as_str())
+                    }
                     let image_name = cid.as_str();
-                    let image_id = match event.r#type.as_str() {
-                        "image" => self.image_id(image_name).expect(
-                            &format!("failed to figure out image id for image {image_name}")
-                                .to_string(),
-                        ),
-                        "container" => {
-                            let image_name = serde_json::from_str::<Image>(&line)
-                                .expect("Failed serdeing Docker container event for image")
-                                .image;
-                            self.image_id(image_name.as_str()).expect(
-                                &format!("failed to figure out image id for image {image_name}")
-                                    .to_string(),
-                            )
-                        }
-                        _ => {
-                            trace!("Skipping event due to irrelevance.");
-                            String::new()
-                        }
-                    };
+                    let image_id = self
+                        .image_id(image_name)
+                        .expect(format!("can't find image id for '{image_name}'").as_str());
                     trace!("Parsed as: {}", format!("{event:?}").code_str());
 
                     Some(Event {
