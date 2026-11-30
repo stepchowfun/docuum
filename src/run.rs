@@ -1335,7 +1335,7 @@ fn vacuum(
     let space = engine.space_usage()?;
     if space > threshold {
         info!(
-            "Docker images are currently using {}, but the limit is {}.",
+            "Images are currently using {}, but the limit is {}.",
             space
                 .get_appropriate_unit(UnitType::Decimal)
                 .to_string()
