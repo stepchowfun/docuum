@@ -724,6 +724,35 @@ impl Engine for Podman {
 }
 
 impl Podman {
+    fn removed_image_event(&self, id: &str) -> Option<Event> {
+        let id = self.normalize_image_id(id)?;
+
+        // Podman can also send a remove event after untagging or a failed removal.
+        match run_command!(self.get_cmd(), "image", "exists", id.as_str()) {
+            Ok(output) if output.status.code() == Some(1) => Some(Event::Image(ImageEvent {
+                r#type: String::from("image"),
+                action: String::from("delete"),
+                actor: DockerEventActor {
+                    id: id.clone(),
+                    attributes: DockerEventActorAttributes { image: None },
+                },
+                id,
+            })),
+            Ok(output) if output.status.success() => None,
+            Ok(output) => {
+                warn!(
+                    "Unable to check whether image {id} was removed ({}).",
+                    output.status
+                );
+                None
+            }
+            Err(error) => {
+                warn!("Unable to check whether image {id} was removed. {error}");
+                None
+            }
+        }
+    }
+
     fn parse_events<'a>(&'a self, reader: impl BufRead + 'a) -> impl Iterator<Item = Event> + 'a {
         reader.lines().filter_map(move |line_option| {
             let line =
@@ -739,32 +768,17 @@ impl Podman {
                 r#type: String,
                 #[serde(rename = "Status")]
                 status: String,
+                #[serde(rename = "ID")]
+                id: Option<String>,
             }
 
             match serde_json::from_str::<Status>(&line) {
                 Ok(status) => match status.status.as_str() {
                     // A commit reports the source container. Rescan to find the new image.
                     "commit" if status.r#type == "container" => Some(Event::RescanImages),
-                    // "remove" => match serde_json::from_str::<PodmanRemoveEvent>(&line) {
-                    //     Ok(event) => {
-                    //         debug!("Parsed as: {}", format!("{event:?}").code_str());
-                    //         trace!("Parsed as: {}", format!("{event:?}").code_str());
-                    //         let name = String::from("unknown");
-                    //         Some(DockerEvent {
-                    //             r#type: event.r#type,
-                    //             action: event.status,
-                    //             actor: DockerEventActor {
-                    //                 id: name.clone(),
-                    //                 attributes: DockerEventActorAttributes { image: Some(name) },
-                    //             },
-                    //         })
-                    //     }
-                    //     Err(error) => {
-                    //         debug!("Skipping due to: {error}");
-                    //         trace!("Skipping due to: {error}");
-                    //         None
-                    //     }
-                    // },
+                    "remove" if status.r#type == "image" => {
+                        self.removed_image_event(status.id.as_deref()?)
+                    }
                     "tag" | "pull" | "untag" | "push" | "loadfromarchive" => {
                         match serde_json::from_str::<PodmanImageEvent>(&line) {
                             Ok(event) => {
@@ -953,19 +967,6 @@ pub struct ImageEvent {
 
     id: String,
 }
-
-// A Docker event (a line of output from `docker system events --format '{{json .}}'`)
-// #[derive(Deserialize, Serialize, Debug)]
-// pub struct PodmanRemoveEvent {
-//     #[serde(rename = "Type")]
-//     r#type: String,
-
-//     #[serde(rename = "Status")]
-//     status: String,
-
-//     #[serde(rename = "ID")]
-//     id: String,
-// }
 
 // A line of output from `docker system df --format '{{json .}}'`
 #[derive(Deserialize, Serialize, Debug)]
@@ -1610,6 +1611,13 @@ pub fn run(
         // Update the timestamp for this image.
         match touch_image(state, &image_id, true, settings.engine.as_ref())? {
             Touch::New => vacuum_and_save(state, false)?,
+            // A removed image can already be back when its removal event is processed.
+            _ if event.r#type == "image"
+                && matches!(event.action.as_str(), "pull" | "loadfromarchive")
+                && settings.engine.space_usage()? > threshold =>
+            {
+                vacuum_and_save(state, false)?;
+            }
             Touch::Updated => state::save(state)?,
             Touch::Unchanged => {}
         }
