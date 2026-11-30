@@ -557,12 +557,12 @@ impl Engine for Docker {
 
                     trace!("Parsed as: {}", format!("{event:?}").code_str());
 
-                    Some(Event {
+                    Some(Event::Image(ImageEvent {
                         r#type: event.r#type,
                         action: event.action,
                         actor: event.actor,
                         id: image_id,
-                    })
+                    }))
                 }
                 Err(error) => {
                     trace!("Skipping due to: {error}");
@@ -719,7 +719,13 @@ impl Engine for Podman {
 
         info!("Listening for Podman events\u{2026}");
 
-        Box::new(reader.lines().filter_map(|line_option| {
+        Box::new(self.parse_events(reader))
+    }
+}
+
+impl Podman {
+    fn parse_events<'a>(&'a self, reader: impl BufRead + 'a) -> impl Iterator<Item = Event> + 'a {
+        reader.lines().filter_map(move |line_option| {
             let line =
                 line_option.expect("Failed to read line from podman event listener's stdout");
 
@@ -729,12 +735,16 @@ impl Engine for Podman {
 
             #[derive(Deserialize, Serialize, Debug)]
             struct Status {
+                #[serde(rename = "Type")]
+                r#type: String,
                 #[serde(rename = "Status")]
                 status: String,
             }
 
             match serde_json::from_str::<Status>(&line) {
                 Ok(status) => match status.status.as_str() {
+                    // A commit reports the source container. Rescan to find the new image.
+                    "commit" if status.r#type == "container" => Some(Event::RescanImages),
                     // "remove" => match serde_json::from_str::<PodmanRemoveEvent>(&line) {
                     //     Ok(event) => {
                     //         debug!("Parsed as: {}", format!("{event:?}").code_str());
@@ -760,7 +770,7 @@ impl Engine for Podman {
                             Ok(event) => {
                                 debug!("Parsed as: {}", format!("{event:?}").code_str());
                                 trace!("Parsed as: {}", format!("{event:?}").code_str());
-                                Some(Event {
+                                Some(Event::Image(ImageEvent {
                                     r#type: event.r#type,
                                     action: event.status,
                                     actor: DockerEventActor {
@@ -770,7 +780,7 @@ impl Engine for Podman {
                                         },
                                     },
                                     id: event.id,
-                                })
+                                }))
                             }
                             Err(error) => {
                                 debug!("Skipping due to: {error}");
@@ -797,7 +807,7 @@ impl Engine for Podman {
                             if action == String::from("died") {
                                 action = String::from("die");
                             }
-                            Some(Event {
+                            Some(Event::Image(ImageEvent {
                                 r#type: event.r#type,
                                 action: action,
                                 actor: DockerEventActor {
@@ -807,7 +817,7 @@ impl Engine for Podman {
                                     },
                                 },
                                 id: id.clone(),
-                            })
+                            }))
                         }
                         Err(error) => {
                             debug!("Skipping due to: {error}");
@@ -827,7 +837,7 @@ impl Engine for Podman {
 
                             debug!("Parsed as: {}", format!("{event:?}").code_str());
                             trace!("Parsed as: {}", format!("{event:?}").code_str());
-                            Some(Event {
+                            Some(Event::Image(ImageEvent {
                                 r#type: event.r#type,
                                 action: String::from("create"),
                                 actor: DockerEventActor {
@@ -837,7 +847,7 @@ impl Engine for Podman {
                                     },
                                 },
                                 id: image_id,
-                            })
+                            }))
                         }
                         Err(error) => {
                             debug!("Skipping due to: {error}");
@@ -856,7 +866,7 @@ impl Engine for Podman {
                     None
                 }
             }
-        }))
+        })
     }
 }
 
@@ -928,7 +938,13 @@ pub struct PodmanCreateEvent {
 }
 
 #[derive(Debug)]
-pub struct Event {
+pub enum Event {
+    Image(ImageEvent),
+    RescanImages,
+}
+
+#[derive(Debug)]
+pub struct ImageEvent {
     r#type: String,
 
     action: String,
@@ -1510,22 +1526,30 @@ pub fn run(
     // (https://github.com/Homebrew/homebrew-core/blob/HEAD/Formula/d/docuum.rb) relies on it.
     info!("Performing an initial vacuum on startup\u{2026}");
 
-    // Run the main vacuum logic.
-    vacuum(
-        state,
-        *first_run,
-        threshold,
-        settings.keep.as_ref(),
-        settings.deletion_chunk_size,
-        settings.min_age,
-        settings.engine.as_ref(),
-    )?;
-    state::save(state)?;
+    let vacuum_and_save = |state: &mut State, first_run| {
+        vacuum(
+            state,
+            first_run,
+            threshold,
+            settings.keep.as_ref(),
+            settings.deletion_chunk_size,
+            settings.min_age,
+            settings.engine.as_ref(),
+        )?;
+        state::save(state)
+    };
+    vacuum_and_save(state, *first_run)?;
     *first_run = false;
 
     let mut image_id_cache = ImageIdCache::new();
 
     for event in settings.engine.read_events(destructors) {
+        let Event::Image(event) = event else {
+            image_id_cache.clear();
+            vacuum_and_save(state, false)?;
+            continue;
+        };
+
         if event.r#type == "image" && event.action == "delete" {
             image_id_cache.clear();
 
@@ -1584,23 +1608,10 @@ pub fn run(
         debug!("Waking up\u{2026}");
 
         // Update the timestamp for this image.
-        let touch = touch_image(state, &image_id, true, settings.engine.as_ref())?;
-        if touch == Touch::New {
-            // Run the main vacuum logic only if a new image came in.
-            vacuum(
-                state,
-                *first_run,
-                threshold,
-                settings.keep.as_ref(),
-                settings.deletion_chunk_size,
-                settings.min_age,
-                settings.engine.as_ref(),
-            )?;
-        }
-
-        // Persist the state, unless nothing changed.
-        if touch != Touch::Unchanged {
-            state::save(state)?;
+        match touch_image(state, &image_id, true, settings.engine.as_ref())? {
+            Touch::New => vacuum_and_save(state, false)?,
+            Touch::Updated => state::save(state)?,
+            Touch::Unchanged => {}
         }
 
         // Inform the user that we're done for now.
@@ -1617,8 +1628,8 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::{
-        IMAGE_ID_CACHE_TTL, ImageIdCache, ImageNode, ImageRecord, LAST_USED_GRANULARITY,
-        RepositoryTag, Touch, construct_polyforest, parse_docker_date, touch_image,
+        Event, IMAGE_ID_CACHE_TTL, ImageIdCache, ImageNode, ImageRecord, LAST_USED_GRANULARITY,
+        Podman, RepositoryTag, Touch, construct_polyforest, parse_docker_date, touch_image,
     };
     use crate::{
         run::default_engine,
@@ -1629,6 +1640,19 @@ mod tests {
         io,
         time::{Duration, Instant, SystemTime, UNIX_EPOCH},
     };
+
+    #[test]
+    fn podman_container_commit_requests_an_image_rescan() {
+        let podman = Podman::new(String::from("podman"));
+        let commit = br#"{"Type":"container","Status":"commit","ID":"source-container"}"#;
+        assert!(matches!(
+            podman.parse_events(commit.as_slice()).next(),
+            Some(Event::RescanImages)
+        ));
+
+        let unrelated = br#"{"Type":"pod","Status":"commit","ID":"other"}"#;
+        assert!(podman.parse_events(unrelated.as_slice()).next().is_none());
+    }
 
     #[test]
     fn uninspectable_container_statuses_are_container_statuses() {
