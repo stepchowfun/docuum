@@ -666,28 +666,37 @@ impl Engine for Podman {
         error!("image record {:#?}", image_record);
         info!("Deleting image {}\u{2026}", image.code_str());
 
-        for repo in image_record.repository_tags.iter().skip(1) {
-            let tag = format!("{}:{}", repo.repository, repo.tag);
-            trace!("untagging {tag} from image {image}");
+        let mut removed_tags = Vec::new();
+        let removal = (|| {
+            for repo in image_record.repository_tags.iter().skip(1) {
+                let tag = format!("{}:{}", repo.repository, repo.tag);
+                trace!("untagging {tag} from image {image}");
 
-            let output = run_command!(self.get_cmd(), "untag", image, tag.as_str())?;
-            if !output.status.success() {
+                let output = run_command!(self.get_cmd(), "untag", image, tag.as_str())?;
+                if !output.status.success() {
+                    return Err(io::Error::other(format!(
+                        "Unable to untag {tag} from image {image} ({}).",
+                        output.status,
+                    )));
+                }
+                removed_tags.push(tag);
+            }
+
+            let child = spawn_command!(self.get_cmd(), "image", "rm", "--no-prune", image)?;
+
+            if !child.wait_with_output()?.status.success() {
                 return Err(io::Error::other(format!(
-                    "Unable to untag {tag} from image {image} ({}).",
-                    output.status,
+                    "Unable to delete image {}.",
+                    image.code_str(),
                 )));
             }
-        }
 
-        let child = spawn_command!(self.get_cmd(), "image", "rm", "--no-prune", image)?;
+            Ok(())
+        })();
 
-        // Ensure the command succeeded.
-        if !child.wait_with_output()?.status.success() {
-            error!("Unable to delete image {}.", image.code_str());
-            return Err(io::Error::other(format!(
-                "Unable to delete image {}.",
-                image.code_str(),
-            )));
+        if let Err(error) = removal {
+            self.restore_image_tags(image, &removed_tags);
+            return Err(error);
         }
 
         let space = self.space_usage()?;
@@ -736,12 +745,64 @@ impl Engine for Podman {
 }
 
 impl Podman {
+    fn image_exists(&self, image: &str) -> io::Result<bool> {
+        let output = run_command!(self.get_cmd(), "image", "exists", image)?;
+        match output.status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => Err(io::Error::other(format!(
+                "Podman image existence check failed ({}).",
+                output.status,
+            ))),
+        }
+    }
+
+    fn restore_image_tags(&self, image: &str, removed_tags: &[String]) {
+        if removed_tags.is_empty() {
+            return;
+        }
+
+        match self.image_exists(image) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(error) => {
+                warn!("Unable to check image {image} before restoring its tags. {error}");
+                return;
+            }
+        }
+
+        for tag in removed_tags {
+            match self.image_exists(tag) {
+                Ok(false) => {}
+                Ok(true) => {
+                    debug!("Leaving tag {tag} with its current image.");
+                    continue;
+                }
+                Err(error) => {
+                    warn!("Unable to check whether tag {tag} is available. {error}");
+                    continue;
+                }
+            }
+
+            match run_command!(self.get_cmd(), "tag", image, tag.as_str()) {
+                Ok(output) if output.status.success() => {
+                    debug!("Restored tag {tag} on image {image}.");
+                }
+                Ok(output) => warn!(
+                    "Unable to restore tag {tag} on image {image} ({}).",
+                    output.status
+                ),
+                Err(error) => warn!("Unable to restore tag {tag} on image {image}. {error}"),
+            }
+        }
+    }
+
     fn removed_image_event(&self, id: &str) -> Option<Event> {
         let id = self.normalize_image_id(id)?;
 
         // Podman can also send a remove event after untagging or a failed removal.
-        match run_command!(self.get_cmd(), "image", "exists", id.as_str()) {
-            Ok(output) if output.status.code() == Some(1) => Some(Event::Image(ImageEvent {
+        match self.image_exists(&id) {
+            Ok(false) => Some(Event::Image(ImageEvent {
                 r#type: String::from("image"),
                 action: String::from("delete"),
                 actor: DockerEventActor {
@@ -750,14 +811,7 @@ impl Podman {
                 },
                 id,
             })),
-            Ok(output) if output.status.success() => None,
-            Ok(output) => {
-                warn!(
-                    "Unable to check whether image {id} was removed ({}).",
-                    output.status
-                );
-                None
-            }
+            Ok(true) => None,
             Err(error) => {
                 warn!("Unable to check whether image {id} was removed. {error}");
                 None
