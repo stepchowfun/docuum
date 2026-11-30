@@ -359,23 +359,17 @@ impl Engine for Docker {
             return Ok(image.parent_id.clone());
         }
 
-        let output = run_command!(
-            self.get_cmd(),
-            "image",
-            "inspect",
-            "--format",
-            "{{.Parent}}",
-            image_id
-        )?;
+        let command = self.get_cmd();
+        let output = Command::new(&command[0])
+            .args(&command[1..])
+            .args(["image", "inspect", "--format", "{{.Parent}}", image_id])
+            .output()?;
 
         // Ensure the command succeeded.
         if !output.status.success() {
             // [tag:missing_parent_behavior] When the image doesn't have a
             // `Parent`, Docker Engine API v1.52 (which ships with Docker Engine
             // v29.0) and higher omit it. Previous versions return empty string.
-            error!("{:?}", output.clone());
-            error!("{:?}", output.stderr.clone());
-            error!("{:?}", String::from_utf8(output.stderr.clone()));
             if let Ok(output_err) = String::from_utf8(output.stderr) {
                 if output_err.contains("map has no entry for key \"Parent\"") {
                     return Ok(None);
