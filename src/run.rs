@@ -341,6 +341,34 @@ pub trait Engine {
                 )))
             })
     }
+
+    fn container_image_id(&self, container_id: &str) -> io::Result<String> {
+        let output = run_command!(
+            self.get_cmd(),
+            "container",
+            "inspect",
+            "--format",
+            "{{.Image}}",
+            container_id,
+        )?;
+
+        if !output.status.success() {
+            return Err(io::Error::other(format!(
+                "Unable to inspect container {container_id} ({}).",
+                output.status,
+            )));
+        }
+
+        let id = String::from_utf8(output.stdout)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+
+        self.normalize_image_id(&id).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Invalid image ID for container {container_id}: {id:?}"),
+            )
+        })
+    }
 }
 
 pub struct Docker {
@@ -498,7 +526,7 @@ impl Engine for Docker {
             let line =
                 line_option.expect("Failed to read line from docker event listener's stdout");
 
-            error!("Incoming event: {}", line.code_str());
+            trace!("Incoming event: {}", line.code_str());
 
             match serde_json::from_str::<DockerEvent>(&line) {
                 Ok(event) => {
@@ -506,18 +534,18 @@ impl Engine for Docker {
                         trace!("Dropped due to irrelevance.");
                         return None;
                     }
-                    error!("event {:#?}", event);
-                    let image_id = if event.action == "untag" || event.action == "delete" {
+                    let image_id = if event.r#type == "container" {
+                        match self.container_image_id(&event.actor.id) {
+                            Ok(id) => id,
+                            Err(error) => {
+                                debug!("Skipping event for container {}. {error}", event.actor.id);
+                                return None;
+                            }
+                        }
+                    } else if matches!(event.action.as_str(), "untag" | "delete") {
                         event.actor.id.clone()
                     } else {
-                        let mut cid = event.actor.id.clone();
-                        if event.r#type == "container" {
-                            let image = event.actor.attributes.image.clone();
-                            cid = image
-                                .expect(format!("can't find image for container {}", cid).as_str())
-                        }
-                        let image_name = cid.as_str();
-                        error!("FUCK");
+                        let image_name = event.actor.id.as_str();
                         self.image_id(image_name)
                             .expect(format!("can't find image id for '{image_name}'").as_str())
                     };
@@ -741,12 +769,18 @@ impl Engine for Podman {
                     }
                     "start" | "died" => match serde_json::from_str::<PodmanContainerEvent>(&line) {
                         Ok(event) => {
+                            if event.r#type != "container" {
+                                return None;
+                            }
                             debug!("Parsed as: {}", format!("{event:?}").code_str());
                             trace!("Parsed as: {}", format!("{event:?}").code_str());
-                            let id = self.image_id(&event.image).expect(
-                                &format!("failed to figure out image id for image {}", event.image)
-                                    .to_string(),
-                            );
+                            let id = match self.container_image_id(&event.id) {
+                                Ok(id) => id,
+                                Err(error) => {
+                                    debug!("Skipping event for container {}. {error}", event.id);
+                                    return None;
+                                }
+                            };
                             let mut action = event.status;
                             if action == String::from("died") {
                                 action = String::from("die");
@@ -867,8 +901,8 @@ pub struct PodmanContainerEvent {
     #[serde(rename = "Status")]
     status: String,
 
-    #[serde(rename = "Image")]
-    image: String,
+    #[serde(rename = "ID")]
+    id: String,
 }
 
 // A Docker event (a line of output from `docker system events --format '{{json .}}'`)
