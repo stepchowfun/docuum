@@ -730,18 +730,26 @@ impl Engine for Podman {
                     },
                     "build" => match serde_json::from_str::<PodmanCreateEvent>(&line) {
                         Ok(event) => {
+                            let Some(image_id) = self.normalize_image_id(&event.name) else {
+                                debug!(
+                                    "Skipping Podman build event with invalid image ID {:?}",
+                                    event.name
+                                );
+                                return None;
+                            };
+
                             debug!("Parsed as: {}", format!("{event:?}").code_str());
                             trace!("Parsed as: {}", format!("{event:?}").code_str());
                             Some(Event {
                                 r#type: event.r#type,
                                 action: String::from("create"),
                                 actor: DockerEventActor {
-                                    id: event.name.clone(),
+                                    id: image_id.clone(),
                                     attributes: DockerEventActorAttributes {
-                                        image: Some(event.name.clone()),
+                                        image: Some(image_id.clone()),
                                     },
                                 },
-                                id: event.name,
+                                id: image_id,
                             })
                         }
                         Err(error) => {
