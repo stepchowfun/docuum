@@ -94,6 +94,8 @@ pub fn default_engine() -> Box<dyn Engine> {
     new_engine(None, None)
 }
 
+pub type EventStream<'a> = Box<dyn Iterator<Item = io::Result<Event>> + 'a>;
+
 pub trait Engine {
     fn get_uninspectable_container_statuses(&self) -> &'static [&'static str];
     fn get_container_statuses(&self) -> &'static [&'static str];
@@ -104,7 +106,7 @@ pub trait Engine {
     fn read_events(
         &self,
         destructors: &Arc<Mutex<Vec<Box<dyn FnOnce() + Send>>>>,
-    ) -> Box<dyn Iterator<Item = Event> + '_>;
+    ) -> io::Result<EventStream<'_>>;
     // Ask Docker for the ID of an image.
     fn image_id(&self, image: &str) -> io::Result<String> {
         // Query Docker for the image ID.
@@ -502,11 +504,10 @@ impl Engine for Docker {
     fn read_events(
         &self,
         destructors: &Arc<Mutex<Vec<Box<dyn FnOnce() + Send>>>>,
-    ) -> Box<dyn Iterator<Item = Event> + '_> {
+    ) -> io::Result<EventStream<'_>> {
         // Spawn `docker system events --format '{{json .}}'`.
         let mut child =
-            spawn_command!(self.get_cmd(), "system", "events", "--format", "{{json .}}")
-                .expect("Failed to spawn docker event listener");
+            spawn_command!(self.get_cmd(), "system", "events", "--format", "{{json .}}")?;
 
         // Buffer the data as we read it line-by-line. The `unwrap` is safe due to [ref:stdout].
         let reader = BufReader::new(
@@ -528,9 +529,11 @@ impl Engine for Docker {
 
         info!("Listening for Docker events\u{2026}");
 
-        Box::new(reader.lines().filter_map(|line_option| {
-            let line =
-                line_option.expect("Failed to read line from docker event listener's stdout");
+        Ok(Box::new(reader.lines().filter_map(|line_result| {
+            let line = match line_result {
+                Ok(line) => line,
+                Err(error) => return Some(Err(error)),
+            };
 
             trace!("Incoming event: {}", line.code_str());
 
@@ -569,19 +572,19 @@ impl Engine for Docker {
 
                     trace!("Parsed as: {}", format!("{event:?}").code_str());
 
-                    Some(Event::Image(ImageEvent {
+                    Some(Ok(Event::Image(ImageEvent {
                         r#type: event.r#type,
                         action: event.action,
                         actor: event.actor,
                         id: image_id,
-                    }))
+                    })))
                 }
                 Err(error) => {
                     trace!("Skipping due to: {error}");
                     None
                 }
             }
-        }))
+        })))
     }
 }
 
@@ -714,11 +717,10 @@ impl Engine for Podman {
     fn read_events(
         &self,
         destructors: &Arc<Mutex<Vec<Box<dyn FnOnce() + Send>>>>,
-    ) -> Box<dyn Iterator<Item = Event> + '_> {
+    ) -> io::Result<EventStream<'_>> {
         // Spawn `docker system events --format '{{json .}}'`.
         let mut child =
-            spawn_command!(self.get_cmd(), "system", "events", "--format", "{{json .}}")
-                .expect("Failed to spawn podman event listener");
+            spawn_command!(self.get_cmd(), "system", "events", "--format", "{{json .}}")?;
 
         // Buffer the data as we read it line-by-line. The `unwrap` is safe due to [ref:stdout].
         let reader = BufReader::new(
@@ -740,7 +742,7 @@ impl Engine for Podman {
 
         info!("Listening for Podman events\u{2026}");
 
-        Box::new(self.parse_events(reader))
+        Ok(Box::new(self.parse_events(reader)))
     }
 }
 
@@ -819,10 +821,15 @@ impl Podman {
         }
     }
 
-    fn parse_events<'a>(&'a self, reader: impl BufRead + 'a) -> impl Iterator<Item = Event> + 'a {
-        reader.lines().filter_map(move |line_option| {
-            let line =
-                line_option.expect("Failed to read line from podman event listener's stdout");
+    fn parse_events<'a>(
+        &'a self,
+        reader: impl BufRead + 'a,
+    ) -> impl Iterator<Item = io::Result<Event>> + 'a {
+        reader.lines().filter_map(move |line_result| {
+            let line = match line_result {
+                Ok(line) => line,
+                Err(error) => return Some(Err(error)),
+            };
 
             debug!("Incoming event: {}", line.code_str());
 
@@ -838,7 +845,7 @@ impl Podman {
                 id: Option<String>,
             }
 
-            match serde_json::from_str::<Status>(&line) {
+            let event = match serde_json::from_str::<Status>(&line) {
                 Ok(status) => match status.status.as_str() {
                     // A commit reports the source container. Rescan to find the new image.
                     "commit" if status.r#type == "container" => Some(Event::RescanImages),
@@ -947,7 +954,8 @@ impl Podman {
                     trace!("Skipping due to: {error}");
                     None
                 }
-            }
+            };
+            event.map(Ok)
         })
     }
 }
@@ -1615,8 +1623,8 @@ pub fn run(
 
     let mut image_id_cache = ImageIdCache::new();
 
-    for event in settings.engine.read_events(destructors) {
-        let Event::Image(event) = event else {
+    for event in settings.engine.read_events(destructors)? {
+        let Event::Image(event) = event? else {
             image_id_cache.clear();
             vacuum_and_save(state, false)?;
             continue;
@@ -1726,11 +1734,21 @@ mod tests {
         let commit = br#"{"Type":"container","Status":"commit","ID":"source-container"}"#;
         assert!(matches!(
             podman.parse_events(commit.as_slice()).next(),
-            Some(Event::RescanImages)
+            Some(Ok(Event::RescanImages))
         ));
 
         let unrelated = br#"{"Type":"pod","Status":"commit","ID":"other"}"#;
         assert!(podman.parse_events(unrelated.as_slice()).next().is_none());
+    }
+
+    #[test]
+    fn podman_event_stream_propagates_read_errors() {
+        let podman = Podman::new(String::from("podman"));
+        let input: &[u8] = b"malformed JSON\n\xff\n";
+        assert!(matches!(
+            podman.parse_events(input).next(),
+            Some(Err(error)) if error.kind() == io::ErrorKind::InvalidData
+        ));
     }
 
     #[test]
