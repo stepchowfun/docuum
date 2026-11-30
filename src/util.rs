@@ -22,10 +22,10 @@ macro_rules! run_command {
 
 #[macro_export]
 macro_rules! spawn_command {
-($runtime:expr, $($arg:expr),+ $(,)?) => {{
-        let mut cmd = std::process::Command::new($runtime);
-
-        cmd.args([$($arg),+])
+($parts:expr, $($arg:expr),+ $(,)?) => {{
+        let executable = &($parts)[0];
+        let mut cmd = std::process::Command::new(executable);
+        cmd.args(&($parts)[1..]).args([$($arg),+])
             .stderr(std::process::Stdio::inherit()).stdout(Stdio::piped());
 
         let command = std::iter::once(cmd.get_program())

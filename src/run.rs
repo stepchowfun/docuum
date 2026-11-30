@@ -373,6 +373,9 @@ impl Engine for Docker {
             // [tag:missing_parent_behavior] When the image doesn't have a
             // `Parent`, Docker Engine API v1.52 (which ships with Docker Engine
             // v29.0) and higher omit it. Previous versions return empty string.
+            error!("{:?}", output.clone());
+            error!("{:?}", output.stderr.clone());
+            error!("{:?}", String::from_utf8(output.stderr.clone()));
             if let Ok(output_err) = String::from_utf8(output.stderr) {
                 if output_err.contains("map has no entry for key \"Parent\"") {
                     return Ok(None);
@@ -410,7 +413,14 @@ impl Engine for Docker {
     fn delete_image(&self, image: &str) -> io::Result<()> {
         info!("Deleting image {}\u{2026}", image.code_str());
 
-        let mut child = spawn_command!("docker", "image", "rm", "--force", "--no-prune", image)?;
+        let mut child = spawn_command!(
+            self.get_cmd(),
+            "image",
+            "rm",
+            "--force",
+            "--no-prune",
+            image
+        )?;
 
         // Ensure the command succeeded.
         if !child.wait()?.success() {
@@ -428,8 +438,9 @@ impl Engine for Docker {
         destructors: &Arc<Mutex<Vec<Box<dyn FnOnce() + Send>>>>,
     ) -> Box<dyn Iterator<Item = Event> + '_> {
         // Spawn `docker system events --format '{{json .}}'`.
-        let mut child = spawn_command!("docker", "system", "events", "--format", "{{json .}}")
-            .expect("Failed to spawn docker event listener");
+        let mut child =
+            spawn_command!(self.get_cmd(), "system", "events", "--format", "{{json .}}")
+                .expect("Failed to spawn docker event listener");
 
         // Buffer the data as we read it line-by-line. The `unwrap` is safe due to [ref:stdout].
         let reader = BufReader::new(
@@ -553,7 +564,7 @@ impl Engine for Podman {
         info!("Deleting image {}\u{2026}", image.code_str());
         error!("podman prune is not a good thing!");
 
-        let mut child = spawn_command!("podman", "image", "rm", "--no-prune", image)?;
+        let mut child = spawn_command!(self.get_cmd(), "image", "rm", "--no-prune", image)?;
 
         // Ensure the command succeeded.
         if !child.wait()?.success() {
@@ -581,8 +592,9 @@ impl Engine for Podman {
         destructors: &Arc<Mutex<Vec<Box<dyn FnOnce() + Send>>>>,
     ) -> Box<dyn Iterator<Item = Event> + '_> {
         // Spawn `docker system events --format '{{json .}}'`.
-        let mut child = spawn_command!("podman", "system", "events", "--format", "{{json .}}")
-            .expect("Failed to spawn podman event listener");
+        let mut child =
+            spawn_command!(self.get_cmd(), "system", "events", "--format", "{{json .}}")
+                .expect("Failed to spawn podman event listener");
 
         // Buffer the data as we read it line-by-line. The `unwrap` is safe due to [ref:stdout].
         let reader = BufReader::new(
