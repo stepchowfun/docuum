@@ -1514,6 +1514,17 @@ pub fn run(
     let mut image_id_cache = ImageIdCache::new();
 
     for event in settings.engine.read_events(destructors) {
+        if event.r#type == "image" && event.action == "delete" {
+            image_id_cache.clear();
+
+            if let Some(image_id) = settings.engine.normalize_image_id(&event.id)
+                && state.images.remove(&image_id).is_some()
+            {
+                state::save(state)?;
+            }
+
+            continue;
+        }
         if event.action == "untag" {
             // since delete don't increase the image space usage we don't care about them
             info!("got untag event");
