@@ -938,8 +938,14 @@ impl ImageIdCache {
 }
 // Determine Docker's root directory.
 #[cfg(target_os = "linux")]
-fn docker_root_dir() -> io::Result<PathBuf> {
-    let output = run_command!(vec!["docker"], "system", "--format", "{{.DockerRootDir}}")?;
+fn docker_root_dir(engine: &dyn Engine) -> io::Result<PathBuf> {
+    let output = run_command!(
+        engine.get_cmd(),
+        "system",
+        "info",
+        "--format",
+        "{{.DockerRootDir}}"
+    )?;
 
     // Ensure the command succeeded.
     if !output.status.success() {
@@ -968,8 +974,8 @@ fn get_disk_by_file<'a>(disks: &'a [Disk], path: &Path) -> io::Result<&'a Disk> 
 
 // Find size of filesystem on which docker root directory is stored.
 #[cfg(target_os = "linux")]
-fn docker_root_dir_filesystem_size() -> io::Result<Byte> {
-    let root_dir = docker_root_dir()?;
+fn docker_root_dir_filesystem_size(engine: &dyn Engine) -> io::Result<Byte> {
+    let root_dir = docker_root_dir(engine)?;
     let disks = Disks::new_with_refreshed_list().map_err(io::Error::other)?;
     let disk = get_disk_by_file(&disks, &root_dir)?;
     Ok(Byte::from(disk.total_space()))
@@ -1387,8 +1393,11 @@ pub fn run(
                 clippy::cast_possible_truncation,
                 clippy::cast_sign_loss
             )]
-            Byte::from_u128((p * docker_root_dir_filesystem_size()?.as_u128() as f64) as u128)
-                .unwrap()
+            Byte::from_u128(
+                (p * docker_root_dir_filesystem_size(settings.engine.as_ref())?.as_u128() as f64)
+                    as u128,
+            )
+            .unwrap()
         }
     };
 
