@@ -473,7 +473,7 @@ impl Engine for Docker {
     fn delete_image(&self, image: &str, _: &ImageRecord) -> io::Result<()> {
         info!("Deleting image {}\u{2026}", image.code_str());
 
-        let mut child = spawn_command!(
+        let child = spawn_command!(
             self.get_cmd(),
             "image",
             "rm",
@@ -483,7 +483,7 @@ impl Engine for Docker {
         )?;
 
         // Ensure the command succeeded.
-        if !child.wait()?.success() {
+        if !child.wait_with_output()?.status.success() {
             return Err(io::Error::other(format!(
                 "Unable to delete image {}.",
                 image.code_str(),
@@ -573,7 +573,14 @@ impl Engine for Podman {
         &["removing"]
     }
     fn get_container_statuses(&self) -> &'static [&'static str] {
-        &["created", "exited", "paused", "removing", "running"]
+        &[
+            "created",
+            "initialized",
+            "exited",
+            "paused",
+            "removing",
+            "running",
+        ]
     }
     fn get_cmd(&self) -> &Vec<String> {
         return &self.cmd;
@@ -655,10 +662,10 @@ impl Engine for Podman {
             }
         }
 
-        let mut child = spawn_command!(self.get_cmd(), "image", "rm", "--no-prune", image)?;
+        let child = spawn_command!(self.get_cmd(), "image", "rm", "--no-prune", image)?;
 
         // Ensure the command succeeded.
-        if !child.wait()?.success() {
+        if !child.wait_with_output()?.status.success() {
             error!("Unable to delete image {}.", image.code_str());
             return Err(io::Error::other(format!(
                 "Unable to delete image {}.",
