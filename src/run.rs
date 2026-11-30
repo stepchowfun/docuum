@@ -110,7 +110,12 @@ pub trait Engine {
     }
 
     fn normalize_image_id(&self, id: &str) -> Option<String> {
-        Some(id.to_string())
+        let id = id.trim();
+        let hash = id.strip_prefix("sha256:").unwrap_or(id);
+        if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        Some(format!("sha256:{}", hash.to_ascii_lowercase()))
     }
 
     // Query Docker for all the images.
@@ -252,24 +257,16 @@ pub trait Engine {
             }
 
             // Interpret the output bytes as UTF-8 and parse the lines.
-            image_ids.extend(
-                String::from_utf8(image_ids_output.stdout)
-                    .map_err(io::Error::other)
-                    .map(|output| {
-                        output
-                            .lines()
-                            .filter_map(|line| {
-                                let trimmed_line = line.trim();
-
-                                if trimmed_line.is_empty() {
-                                    None
-                                } else {
-                                    Some(trimmed_line.to_owned())
-                                }
-                            })
-                            .collect::<Vec<_>>()
-                    })?,
-            );
+            let output = String::from_utf8(image_ids_output.stdout).map_err(io::Error::other)?;
+            for raw_id in output.lines().map(str::trim).filter(|id| !id.is_empty()) {
+                let id = self.normalize_image_id(raw_id).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("Invalid container image ID {raw_id:?}"),
+                    )
+                })?;
+                image_ids.insert(id);
+            }
         }
 
         Ok(image_ids)
@@ -409,15 +406,6 @@ impl Engine for Docker {
                 }
             })
             .map_err(io::Error::other)
-    }
-
-    fn normalize_image_id(&self, id: &str) -> Option<String> {
-        let id = id.trim();
-        let hash = id.strip_prefix("sha256:").unwrap_or(id);
-        if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return None;
-        }
-        Some(format!("sha256:{}", hash.to_ascii_lowercase()))
     }
 
     // Delete a Docker image.
