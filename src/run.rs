@@ -50,20 +50,41 @@ pub fn new_engine(engine: Option<String>, cmd: Option<String>) -> Box<dyn Engine
             }
         },
         None => {
-            if run_command!(vec!["docker"], "--version")
-                .map(|output| output.status.success())
-                .unwrap_or(false)
-            {
-                Box::new(Docker::new(cmd.unwrap_or(String::from("docker"))))
-            } else if run_command!(vec!["podman"], "--version")
-                .map(|output| output.status.success())
-                .unwrap_or(false)
-            {
-                Box::new(Podman::new(cmd.unwrap_or(String::from("podman"))))
-            } else {
-                println!("can find neither `docker` nor `podman` on this system.");
-                exit(1);
+            let commands = match cmd {
+                Some(command) => vec![command],
+                None => vec![String::from("docker"), String::from("podman")],
+            };
+
+            for command in commands {
+                let Ok(parts) = shell_words::split(&command) else {
+                    continue;
+                };
+                if parts.is_empty() {
+                    continue;
+                }
+
+                let Ok(output) = run_command!(parts, "--version") else {
+                    continue;
+                };
+                if !output.status.success() {
+                    continue;
+                }
+
+                let version = String::from_utf8_lossy(&output.stdout);
+                for line in version.lines().map(str::trim_start) {
+                    if line.starts_with("Docker version ") {
+                        return Box::new(Docker::new(command));
+                    }
+                    if line.starts_with("podman version ") {
+                        return Box::new(Podman::new(command));
+                    }
+                }
             }
+
+            eprintln!(
+                "Unable to identify a container engine. Specify --engine docker or --engine podman."
+            );
+            exit(1);
         }
     }
 }
