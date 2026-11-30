@@ -125,18 +125,15 @@ pub trait Engine {
             )));
         }
 
-        // Interpret the output bytes as UTF-8 and trim any leading/trailing whitespace.
-        let id = self
-            .normalize_image_id(
-                String::from_utf8(output.stdout)
-                    .map(|output| output.trim().to_owned())
-                    .map_err(io::Error::other)
-                    .expect("can't normalize id")
-                    .as_str(),
-            )
-            .expect("can't normalize id");
+        let raw_id = String::from_utf8(output.stdout)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
 
-        Ok(id)
+        self.normalize_image_id(&raw_id).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Invalid ID for image {image}: {raw_id:?}"),
+            )
+        })
     }
 
     fn normalize_image_id(&self, id: &str) -> Option<String> {
@@ -546,8 +543,16 @@ impl Engine for Docker {
                         event.actor.id.clone()
                     } else {
                         let image_name = event.actor.id.as_str();
-                        self.image_id(image_name)
-                            .expect(format!("can't find image id for '{image_name}'").as_str())
+                        match self.image_id(image_name) {
+                            Ok(id) => id,
+                            Err(error) => {
+                                debug!(
+                                    "Skipping Docker {} event for {image_name}. {error}",
+                                    event.action
+                                );
+                                return None;
+                            }
+                        }
                     };
 
                     trace!("Parsed as: {}", format!("{event:?}").code_str());
