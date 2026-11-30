@@ -593,17 +593,17 @@ impl Engine for Podman {
         error!("image record {:#?}", image_record);
         info!("Deleting image {}\u{2026}", image.code_str());
 
-        for repo in &image_record.repository_tags[1..] {
-            trace!(
-                "untagging {}:{} from image {image}",
-                repo.repository, repo.tag
-            );
-            run_command!(
-                self.get_cmd(),
-                "untag",
-                image,
-                format!("{}:{}", repo.repository, repo.tag).as_str(),
-            )?;
+        for repo in image_record.repository_tags.iter().skip(1) {
+            let tag = format!("{}:{}", repo.repository, repo.tag);
+            trace!("untagging {tag} from image {image}");
+
+            let output = run_command!(self.get_cmd(), "untag", image, tag.as_str())?;
+            if !output.status.success() {
+                return Err(io::Error::other(format!(
+                    "Unable to untag {tag} from image {image} ({}).",
+                    output.status,
+                )));
+            }
         }
 
         let mut child = spawn_command!(self.get_cmd(), "image", "rm", "--no-prune", image)?;
