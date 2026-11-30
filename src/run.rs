@@ -79,7 +79,7 @@ pub trait Engine {
     fn get_cmd(&self) -> &Vec<String>;
     fn get_root(&self) -> String;
     fn parent_id(&self, state: &State, image_id: &str) -> io::Result<Option<String>>;
-    fn delete_image(&self, image: &str) -> io::Result<()>;
+    fn delete_image(&self, image: &str, image_record: &ImageRecord) -> io::Result<()>;
     fn read_events(
         &self,
         destructors: &Arc<Mutex<Vec<Box<dyn FnOnce() + Send>>>>,
@@ -421,7 +421,7 @@ impl Engine for Docker {
     }
 
     // Delete a Docker image.
-    fn delete_image(&self, image: &str) -> io::Result<()> {
+    fn delete_image(&self, image: &str, _: &ImageRecord) -> io::Result<()> {
         info!("Deleting image {}\u{2026}", image.code_str());
 
         let mut child = spawn_command!(
@@ -589,8 +589,21 @@ impl Engine for Podman {
     }
 
     // Delete a Docker image.
-    fn delete_image(&self, image: &str) -> io::Result<()> {
+    fn delete_image(&self, image: &str, image_record: &ImageRecord) -> io::Result<()> {
+        error!("image record {:#?}", image_record);
         info!("Deleting image {}\u{2026}", image.code_str());
+
+        for repo in &image_record.repository_tags[1..] {
+            trace!(
+                "untagging {}:{} from image {image}",
+                repo.repository, repo.tag
+            );
+            run_command!(
+                self.get_cmd(),
+                "untag",
+                format!("{}:{}", repo.repository, repo.tag).as_str(),
+            )?;
+        }
 
         let mut child = spawn_command!(self.get_cmd(), "image", "rm", "--no-prune", image)?;
 
@@ -680,7 +693,7 @@ impl Engine for Podman {
                     //         None
                     //     }
                     // },
-                    "pull" | "untag" | "push" | "loadfromarchive" => {
+                    "tag" | "pull" | "untag" | "push" | "loadfromarchive" => {
                         match serde_json::from_str::<PodmanImageEvent>(&line) {
                             Ok(event) => {
                                 debug!("Parsed as: {}", format!("{event:?}").code_str());
@@ -1334,9 +1347,9 @@ fn vacuum(
 
         // Start deleting images, beginning with the least recently used.
         for image_ids in sorted_image_nodes.chunks_mut(deletion_chunk_size) {
-            for (image_id, _) in image_ids {
+            for (image_id, image_node) in image_ids {
                 // Delete the image.
-                if let Err(error) = engine.delete_image(image_id) {
+                if let Err(error) = engine.delete_image(image_id, &image_node.image_record) {
                     // The deletion failed. Just log the error and proceed.
                     error!("{error}");
                 } else {
