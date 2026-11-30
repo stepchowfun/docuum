@@ -601,6 +601,7 @@ impl Engine for Podman {
             run_command!(
                 self.get_cmd(),
                 "untag",
+                image,
                 format!("{}:{}", repo.repository, repo.tag).as_str(),
             )?;
         }
