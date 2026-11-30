@@ -855,6 +855,14 @@ impl Podman {
                     "tag" | "pull" | "untag" | "push" | "loadfromarchive" => {
                         match serde_json::from_str::<PodmanImageEvent>(&line) {
                             Ok(event) => {
+                                let Some(image_id) = self.normalize_image_id(&event.id) else {
+                                    debug!(
+                                        "Skipping Podman {} event with invalid image ID {:?}",
+                                        event.status, event.id
+                                    );
+                                    return None;
+                                };
+
                                 debug!("Parsed as: {}", format!("{event:?}").code_str());
                                 trace!("Parsed as: {}", format!("{event:?}").code_str());
                                 Some(Event::Image(ImageEvent {
@@ -866,7 +874,7 @@ impl Podman {
                                             image: Some(event.name),
                                         },
                                     },
-                                    id: event.id,
+                                    id: image_id,
                                 }))
                             }
                             Err(error) => {
@@ -1749,6 +1757,33 @@ mod tests {
             podman.parse_events(input).next(),
             Some(Err(error)) if error.kind() == io::ErrorKind::InvalidData
         ));
+    }
+
+    #[test]
+    fn podman_image_events_skip_invalid_ids() {
+        let podman = Podman::new(String::from("podman"));
+        let malformed_id = "z".repeat(64);
+        let valid_id = "A".repeat(64);
+        let input = ["", &malformed_id, &valid_id]
+            .into_iter()
+            .map(|id| {
+                serde_json::json!({
+                    "Type": "image",
+                    "Status": "pull",
+                    "ID": id,
+                    "Name": "localhost/docuum-test:latest"
+                })
+                .to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut events = podman.parse_events(input.as_bytes());
+        let expected_id = format!("sha256:{}", valid_id.to_ascii_lowercase());
+        assert!(matches!(
+            events.next(),
+            Some(Ok(Event::Image(event))) if event.id == expected_id
+        ));
+        assert!(events.next().is_none());
     }
 
     #[test]
