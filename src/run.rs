@@ -14,7 +14,7 @@ use std::{
     collections::{HashMap, HashSet, hash_map::Entry},
     io::{self, BufRead, BufReader},
     ops::Deref,
-    process::{Command, Stdio},
+    process::{Command, Stdio, exit},
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
     vec,
@@ -38,6 +38,40 @@ const IMAGE_ID_CACHE_TTL: Duration = Duration::from_mins(5);
 // state is persisted when an image is used repeatedly (e.g., by healthchecks)
 // [tag:last_used_granularity].
 const LAST_USED_GRANULARITY: Duration = Duration::from_mins(1);
+
+pub fn new_engine(engine: Option<String>, cmd: Option<String>) -> Box<dyn Engine> {
+    match engine {
+        Some(value) => match value.to_lowercase().as_str() {
+            "docker" => Box::new(Docker::new(cmd.unwrap_or(String::from("docker")))),
+            "podman" => Box::new(Podman::new(cmd.unwrap_or(String::from("podman")))),
+            &_ => {
+                println!("Uknown engine type '{value}'");
+                exit(1);
+            }
+        },
+        None => {
+            if run_command!(vec!["docker"], "--version")
+                .map(|output| output.status.success())
+                .unwrap_or(false)
+            {
+                Box::new(Docker::new(cmd.unwrap_or(String::from("docker"))))
+            } else if run_command!(vec!["podman"], "--version")
+                .map(|output| output.status.success())
+                .unwrap_or(false)
+            {
+                Box::new(Podman::new(cmd.unwrap_or(String::from("podman"))))
+            } else {
+                println!("can find neither `docker` nor `podman` on this system.");
+                exit(1);
+            }
+        }
+    }
+}
+
+#[allow(dead_code)]
+pub fn default_engine() -> Box<dyn Engine> {
+    new_engine(None, None)
+}
 
 pub trait Engine {
     fn get_uninspectable_container_statuses(&self) -> &'static [&'static str];
@@ -1428,709 +1462,717 @@ pub fn run(
     )))
 }
 
-// #[cfg(test)]
-// mod tests {
-//     use super::{
-//         CONTAINER_STATUSES, IMAGE_ID_CACHE_TTL, ImageIdCache, ImageNode, ImageRecord,
-//         LAST_USED_GRANULARITY, RepositoryTag, Touch, UNINSPECTABLE_CONTAINER_STATUSES,
-//         construct_polyforest, parse_docker_date, touch_image,
-//     };
-//     use crate::{
-//         run::Podman,
-//         state::{self, State},
-//     };
-//     use std::{
-//         collections::{HashMap, HashSet},
-//         io,
-//         time::{Duration, Instant, SystemTime, UNIX_EPOCH},
-//     };
-
-//     #[test]
-//     fn uninspectable_container_statuses_are_container_statuses() {
-//         assert!(
-//             UNINSPECTABLE_CONTAINER_STATUSES
-//                 .iter()
-//                 .all(|status| CONTAINER_STATUSES.contains(status)),
-//         );
-//     }
-
-//     // Resolve any image to a fixed ID, for testing `ImageIdCache`.
-//     fn resolve_to(image_id: &str) -> impl FnOnce(&str) -> io::Result<String> {
-//         move |_| Ok(image_id.to_owned())
-//     }
-
-//     #[test]
-//     fn image_id_cache_hit() -> io::Result<()> {
-//         let mut cache = ImageIdCache::new();
-//         let now = Instant::now();
-
-//         assert_eq!(cache.get("alpine", now, resolve_to("id-0"))?, "id-0");
-//         assert_eq!(
-//             cache.get("alpine", now + IMAGE_ID_CACHE_TTL / 2, |_| {
-//                 panic!("The cached ID should have been used.")
-//             })?,
-//             "id-0",
-//         );
-
-//         Ok(())
-//     }
-
-//     #[test]
-//     fn image_id_cache_expiry() -> io::Result<()> {
-//         let mut cache = ImageIdCache::new();
-//         let now = Instant::now();
-
-//         assert_eq!(cache.get("alpine", now, resolve_to("id-0"))?, "id-0");
-//         assert_eq!(
-//             cache.get("alpine", now + IMAGE_ID_CACHE_TTL, resolve_to("id-1"))?,
-//             "id-1",
-//         );
-
-//         Ok(())
-//     }
-
-//     #[test]
-//     fn image_id_cache_eviction() -> io::Result<()> {
-//         let mut cache = ImageIdCache::new();
-//         let now = Instant::now();
-
-//         cache.get("alpine", now, resolve_to("id-0"))?;
-//         cache.get("debian", now + IMAGE_ID_CACHE_TTL, resolve_to("id-1"))?;
-
-//         assert_eq!(cache.entries.len(), 1);
-//         assert!(cache.entries.contains_key("debian"));
-
-//         Ok(())
-//     }
-
-//     #[test]
-//     fn image_id_cache_clear() -> io::Result<()> {
-//         let mut cache = ImageIdCache::new();
-//         let now = Instant::now();
-
-//         cache.get("alpine", now, resolve_to("id-0"))?;
-//         cache.clear();
-
-//         assert_eq!(cache.get("alpine", now, resolve_to("id-1"))?, "id-1");
-
-//         Ok(())
-//     }
-
-//     #[test]
-//     fn image_id_cache_error() {
-//         let mut cache = ImageIdCache::new();
-//         let now = Instant::now();
-
-//         assert!(
-//             cache
-//                 .get("alpine", now, |_| Err(io::Error::other("No such image.")))
-//                 .is_err(),
-//         );
-//         assert!(cache.entries.is_empty());
-//     }
-
-//     // Construct a state containing a single image with the given last-used timestamp.
-//     fn state_with_image(image_id: &str, last_used_since_epoch: Duration) -> State {
-//         let mut images = HashMap::new();
-//         images.insert(
-//             image_id.to_owned(),
-//             state::Image {
-//                 parent_id: None,
-//                 last_used_since_epoch,
-//             },
-//         );
-//         State { images }
-//     }
-
-//     #[test]
-//     fn touch_image_recent() -> io::Result<()> {
-//         let image_id = "sha256:fe6ac15c7fac4b9b3a4c7c6eba0b1c8e0e3d2b3a1b0c9d8e7f6a5b4c3d2e1f0a";
-//         let last_used = SystemTime::now()
-//             .duration_since(UNIX_EPOCH)
-//             .map_err(io::Error::other)?;
-//         let mut state = state_with_image(image_id, last_used);
-//         let engine = Box::new(Podman::new());
-
-//         assert_eq!(
-//             touch_image(&mut state, image_id, false, engine.as_ref())?,
-//             Touch::Unchanged
-//         );
-//         assert_eq!(state.images[image_id].last_used_since_epoch, last_used);
-
-//         Ok(())
-//     }
-
-//     #[test]
-//     fn touch_image_stale() -> io::Result<()> {
-//         let image_id = "sha256:fe6ac15c7fac4b9b3a4c7c6eba0b1c8e0e3d2b3a1b0c9d8e7f6a5b4c3d2e1f0a";
-//         let last_used = SystemTime::now()
-//             .duration_since(UNIX_EPOCH)
-//             .map_err(io::Error::other)?
-//             .saturating_sub(LAST_USED_GRANULARITY);
-//         let mut state = state_with_image(image_id, last_used);
-
-//         assert_eq!(touch_image(&mut state, image_id, false)?, Touch::Updated);
-//         assert!(state.images[image_id].last_used_since_epoch > last_used);
-
-//         Ok(())
-//     }
-
-//     #[test]
-//     fn touch_image_future() -> io::Result<()> {
-//         let image_id = "sha256:fe6ac15c7fac4b9b3a4c7c6eba0b1c8e0e3d2b3a1b0c9d8e7f6a5b4c3d2e1f0a";
-//         let last_used = SystemTime::now()
-//             .duration_since(UNIX_EPOCH)
-//             .map_err(io::Error::other)?
-//             + Duration::from_hours(1);
-//         let mut state = state_with_image(image_id, last_used);
-
-//         assert_eq!(touch_image(&mut state, image_id, false)?, Touch::Updated);
-//         assert!(state.images[image_id].last_used_since_epoch < last_used);
-
-//         Ok(())
-//     }
-
-//     #[test]
-//     fn parse_docker_date_valid() {
-//         assert_eq!(
-//             parse_docker_date("2022-02-25 12:53:30 -0800 PST").unwrap(),
-//             Duration::from_secs(1_645_822_410),
-//         );
-//     }
-
-//     #[test]
-//     fn parse_docker_date_before_unix_epoch() {
-//         assert_eq!(
-//             parse_docker_date("0001-01-01 00:00:00 +0000 UTC").unwrap(),
-//             Duration::ZERO,
-//         );
-//     }
-
-//     #[test]
-//     fn parse_docker_date_invalid() {
-//         assert!(parse_docker_date("invalid").is_err());
-//     }
-
-//     #[test]
-//     fn construct_polyforest_empty() -> io::Result<()> {
-//         let state = State {
-//             images: HashMap::new(),
-//         };
-
-//         let image_records = HashMap::new();
-//         let image_ids_in_use = HashSet::new();
-//         let image_graph = construct_polyforest(&state, true, &image_records, &image_ids_in_use)?;
-
-//         assert_eq!(0, image_graph.len());
-
-//         Ok(())
-//     }
-
-//     #[test]
-//     fn construct_polyforest_single_image() -> io::Result<()> {
-//         let image_id = "id-0";
-
-//         let mut images = HashMap::new();
-//         images.insert(
-//             image_id.to_owned(),
-//             state::Image {
-//                 parent_id: None,
-//                 last_used_since_epoch: Duration::from_secs(42),
-//             },
-//         );
-
-//         let state = State { images };
-
-//         let image_record = ImageRecord {
-//             parent_id: None,
-//             created_since_epoch: Duration::from_secs(100),
-//             repository_tags: vec![RepositoryTag {
-//                 repository: String::from("alpine"),
-//                 tag: String::from("latest"),
-//             }],
-//         };
-
-//         let mut image_records = HashMap::new();
-//         image_records.insert(image_id.to_owned(), image_record.clone());
-//         let image_ids_in_use = HashSet::new();
-//         let image_graph = construct_polyforest(&state, true, &image_records, &image_ids_in_use)?;
-
-//         assert_eq!(1, image_graph.len());
-
-//         assert_eq!(
-//             Some(&ImageNode {
-//                 image_record,
-//                 last_used_since_epoch: Duration::from_secs(42),
-//                 ancestors: 0,
-//             }),
-//             image_graph.get(image_id),
-//         );
-
-//         Ok(())
-//     }
-
-//     #[test]
-//     fn construct_polyforest_single_image_missing_state() -> io::Result<()> {
-//         let image_id = "id-0";
-//         let images = HashMap::new();
-//         let state = State { images };
-
-//         let image_record = ImageRecord {
-//             parent_id: None,
-//             created_since_epoch: Duration::from_secs(100),
-//             repository_tags: vec![RepositoryTag {
-//                 repository: String::from("alpine"),
-//                 tag: String::from("latest"),
-//             }],
-//         };
-
-//         let mut image_records = HashMap::new();
-//         image_records.insert(image_id.to_owned(), image_record.clone());
-//         let image_ids_in_use = HashSet::new();
-//         let image_graph = construct_polyforest(&state, true, &image_records, &image_ids_in_use)?;
-
-//         assert_eq!(1, image_graph.len());
-
-//         assert_eq!(
-//             Some(&ImageNode {
-//                 image_record,
-//                 last_used_since_epoch: Duration::from_secs(100),
-//                 ancestors: 0,
-//             }),
-//             image_graph.get(image_id),
-//         );
-
-//         Ok(())
-//     }
-
-//     #[test]
-//     fn construct_polyforest_parent_child_increasing_timestamps() -> io::Result<()> {
-//         let image_id_0 = "id-0";
-//         let image_id_1 = "id-1";
-
-//         let mut images = HashMap::new();
-//         images.insert(
-//             image_id_0.to_owned(),
-//             state::Image {
-//                 parent_id: None,
-//                 last_used_since_epoch: Duration::from_secs(42),
-//             },
-//         );
-//         images.insert(
-//             image_id_1.to_owned(),
-//             state::Image {
-//                 parent_id: Some(image_id_0.to_owned()),
-//                 last_used_since_epoch: Duration::from_secs(43),
-//             },
-//         );
-
-//         let state = State { images };
-
-//         let image_record_0 = ImageRecord {
-//             parent_id: None,
-//             created_since_epoch: Duration::from_secs(100),
-//             repository_tags: vec![RepositoryTag {
-//                 repository: String::from("alpine"),
-//                 tag: String::from("latest"),
-//             }],
-//         };
-
-//         let image_record_1 = ImageRecord {
-//             parent_id: Some(image_id_0.to_owned()),
-//             created_since_epoch: Duration::from_secs(101),
-//             repository_tags: vec![RepositoryTag {
-//                 repository: String::from("debian"),
-//                 tag: String::from("latest"),
-//             }],
-//         };
-
-//         let mut image_records = HashMap::new();
-//         image_records.insert(image_id_0.to_owned(), image_record_0.clone());
-//         image_records.insert(image_id_1.to_owned(), image_record_1.clone());
-//         let image_ids_in_use = HashSet::new();
-//         let image_graph = construct_polyforest(&state, true, &image_records, &image_ids_in_use)?;
-
-//         assert_eq!(2, image_graph.len());
-
-//         assert_eq!(
-//             Some(&ImageNode {
-//                 image_record: image_record_0,
-//                 last_used_since_epoch: Duration::from_secs(43),
-//                 ancestors: 0,
-//             }),
-//             image_graph.get(image_id_0),
-//         );
-
-//         assert_eq!(
-//             Some(&ImageNode {
-//                 image_record: image_record_1,
-//                 last_used_since_epoch: Duration::from_secs(43),
-//                 ancestors: 1,
-//             }),
-//             image_graph.get(image_id_1),
-//         );
-
-//         Ok(())
-//     }
-
-//     #[test]
-//     fn construct_polyforest_parent_child_decreasing_timestamps() -> io::Result<()> {
-//         let image_id_0 = "id-0";
-//         let image_id_1 = "id-1";
-
-//         let mut images = HashMap::new();
-//         images.insert(
-//             image_id_0.to_owned(),
-//             state::Image {
-//                 parent_id: None,
-//                 last_used_since_epoch: Duration::from_secs(43),
-//             },
-//         );
-//         images.insert(
-//             image_id_1.to_owned(),
-//             state::Image {
-//                 parent_id: Some(image_id_0.to_owned()),
-//                 last_used_since_epoch: Duration::from_secs(42),
-//             },
-//         );
-
-//         let state = State { images };
-
-//         let image_record_0 = ImageRecord {
-//             parent_id: None,
-//             created_since_epoch: Duration::from_secs(100),
-//             repository_tags: vec![RepositoryTag {
-//                 repository: String::from("alpine"),
-//                 tag: String::from("latest"),
-//             }],
-//         };
-
-//         let image_record_1 = ImageRecord {
-//             parent_id: Some(image_id_0.to_owned()),
-//             created_since_epoch: Duration::from_secs(101),
-//             repository_tags: vec![RepositoryTag {
-//                 repository: String::from("debian"),
-//                 tag: String::from("latest"),
-//             }],
-//         };
-
-//         let mut image_records = HashMap::new();
-//         image_records.insert(image_id_0.to_owned(), image_record_0.clone());
-//         image_records.insert(image_id_1.to_owned(), image_record_1.clone());
-//         let image_ids_in_use = HashSet::new();
-//         let image_graph = construct_polyforest(&state, true, &image_records, &image_ids_in_use)?;
-
-//         assert_eq!(2, image_graph.len());
-
-//         assert_eq!(
-//             Some(&ImageNode {
-//                 image_record: image_record_0,
-//                 last_used_since_epoch: Duration::from_secs(43),
-//                 ancestors: 0,
-//             }),
-//             image_graph.get(image_id_0),
-//         );
-
-//         assert_eq!(
-//             Some(&ImageNode {
-//                 image_record: image_record_1,
-//                 last_used_since_epoch: Duration::from_secs(42),
-//                 ancestors: 1,
-//             }),
-//             image_graph.get(image_id_1),
-//         );
-
-//         Ok(())
-//     }
-
-//     #[test]
-//     fn construct_polyforest_grandparent_parent_child_increasing_timestamps() -> io::Result<()> {
-//         let image_id_0 = "id-0";
-//         let image_id_1 = "id-1";
-//         let image_id_2 = "id-2";
-
-//         let mut images = HashMap::new();
-//         images.insert(
-//             image_id_0.to_owned(),
-//             state::Image {
-//                 parent_id: None,
-//                 last_used_since_epoch: Duration::from_secs(42),
-//             },
-//         );
-//         images.insert(
-//             image_id_1.to_owned(),
-//             state::Image {
-//                 parent_id: Some(image_id_0.to_owned()),
-//                 last_used_since_epoch: Duration::from_secs(43),
-//             },
-//         );
-//         images.insert(
-//             image_id_2.to_owned(),
-//             state::Image {
-//                 parent_id: Some(image_id_1.to_owned()),
-//                 last_used_since_epoch: Duration::from_secs(44),
-//             },
-//         );
-
-//         let state = State { images };
-
-//         let image_record_0 = ImageRecord {
-//             parent_id: None,
-//             created_since_epoch: Duration::from_secs(100),
-//             repository_tags: vec![RepositoryTag {
-//                 repository: String::from("alpine"),
-//                 tag: String::from("latest"),
-//             }],
-//         };
-
-//         let image_record_1 = ImageRecord {
-//             parent_id: Some(image_id_0.to_owned()),
-//             created_since_epoch: Duration::from_secs(101),
-//             repository_tags: vec![RepositoryTag {
-//                 repository: String::from("debian"),
-//                 tag: String::from("latest"),
-//             }],
-//         };
-
-//         let image_record_2 = ImageRecord {
-//             parent_id: Some(image_id_1.to_owned()),
-//             created_since_epoch: Duration::from_secs(102),
-//             repository_tags: vec![RepositoryTag {
-//                 repository: String::from("ubuntu"),
-//                 tag: String::from("latest"),
-//             }],
-//         };
-
-//         let mut image_records = HashMap::new();
-//         image_records.insert(image_id_0.to_owned(), image_record_0.clone());
-//         image_records.insert(image_id_1.to_owned(), image_record_1.clone());
-//         image_records.insert(image_id_2.to_owned(), image_record_2.clone());
-//         let image_ids_in_use = HashSet::new();
-//         let image_graph = construct_polyforest(&state, true, &image_records, &image_ids_in_use)?;
-
-//         assert_eq!(3, image_graph.len());
-
-//         assert_eq!(
-//             Some(&ImageNode {
-//                 image_record: image_record_0,
-//                 last_used_since_epoch: Duration::from_secs(44),
-//                 ancestors: 0,
-//             }),
-//             image_graph.get(image_id_0),
-//         );
-
-//         assert_eq!(
-//             Some(&ImageNode {
-//                 image_record: image_record_1,
-//                 last_used_since_epoch: Duration::from_secs(44),
-//                 ancestors: 1,
-//             }),
-//             image_graph.get(image_id_1),
-//         );
-
-//         assert_eq!(
-//             Some(&ImageNode {
-//                 image_record: image_record_2,
-//                 last_used_since_epoch: Duration::from_secs(44),
-//                 ancestors: 2,
-//             }),
-//             image_graph.get(image_id_2),
-//         );
-
-//         Ok(())
-//     }
-
-//     #[test]
-//     fn construct_polyforest_grandparent_parent_child_decreasing_timestamps() -> io::Result<()> {
-//         let image_id_0 = "id-0";
-//         let image_id_1 = "id-1";
-//         let image_id_2 = "id-2";
-
-//         let mut images = HashMap::new();
-//         images.insert(
-//             image_id_0.to_owned(),
-//             state::Image {
-//                 parent_id: None,
-//                 last_used_since_epoch: Duration::from_secs(44),
-//             },
-//         );
-//         images.insert(
-//             image_id_1.to_owned(),
-//             state::Image {
-//                 parent_id: Some(image_id_0.to_owned()),
-//                 last_used_since_epoch: Duration::from_secs(43),
-//             },
-//         );
-//         images.insert(
-//             image_id_2.to_owned(),
-//             state::Image {
-//                 parent_id: Some(image_id_1.to_owned()),
-//                 last_used_since_epoch: Duration::from_secs(42),
-//             },
-//         );
-
-//         let state = State { images };
-
-//         let image_record_0 = ImageRecord {
-//             parent_id: None,
-//             created_since_epoch: Duration::from_secs(100),
-//             repository_tags: vec![RepositoryTag {
-//                 repository: String::from("alpine"),
-//                 tag: String::from("latest"),
-//             }],
-//         };
-
-//         let image_record_1 = ImageRecord {
-//             parent_id: Some(image_id_0.to_owned()),
-//             created_since_epoch: Duration::from_secs(101),
-//             repository_tags: vec![RepositoryTag {
-//                 repository: String::from("debian"),
-//                 tag: String::from("latest"),
-//             }],
-//         };
-
-//         let image_record_2 = ImageRecord {
-//             parent_id: Some(image_id_1.to_owned()),
-//             created_since_epoch: Duration::from_secs(102),
-//             repository_tags: vec![RepositoryTag {
-//                 repository: String::from("ubuntu"),
-//                 tag: String::from("latest"),
-//             }],
-//         };
-
-//         let mut image_records = HashMap::new();
-//         image_records.insert(image_id_0.to_owned(), image_record_0.clone());
-//         image_records.insert(image_id_1.to_owned(), image_record_1.clone());
-//         image_records.insert(image_id_2.to_owned(), image_record_2.clone());
-//         let image_ids_in_use = HashSet::new();
-//         let image_graph = construct_polyforest(&state, true, &image_records, &image_ids_in_use)?;
-
-//         assert_eq!(3, image_graph.len());
-
-//         assert_eq!(
-//             Some(&ImageNode {
-//                 image_record: image_record_0,
-//                 last_used_since_epoch: Duration::from_secs(44),
-//                 ancestors: 0,
-//             }),
-//             image_graph.get(image_id_0),
-//         );
-
-//         assert_eq!(
-//             Some(&ImageNode {
-//                 image_record: image_record_1,
-//                 last_used_since_epoch: Duration::from_secs(43),
-//                 ancestors: 1,
-//             }),
-//             image_graph.get(image_id_1),
-//         );
-
-//         assert_eq!(
-//             Some(&ImageNode {
-//                 image_record: image_record_2,
-//                 last_used_since_epoch: Duration::from_secs(42),
-//                 ancestors: 2,
-//             }),
-//             image_graph.get(image_id_2),
-//         );
-
-//         Ok(())
-//     }
-
-//     #[test]
-//     fn construct_polyforest_multiple_children() -> io::Result<()> {
-//         let image_id_0 = "id-0";
-//         let image_id_1 = "id-1";
-//         let image_id_2 = "id-2";
-
-//         let mut images = HashMap::new();
-//         images.insert(
-//             image_id_0.to_owned(),
-//             state::Image {
-//                 parent_id: None,
-//                 last_used_since_epoch: Duration::from_secs(43),
-//             },
-//         );
-//         images.insert(
-//             image_id_1.to_owned(),
-//             state::Image {
-//                 parent_id: Some(image_id_0.to_owned()),
-//                 last_used_since_epoch: Duration::from_secs(42),
-//             },
-//         );
-//         images.insert(
-//             image_id_2.to_owned(),
-//             state::Image {
-//                 parent_id: Some(image_id_0.to_owned()),
-//                 last_used_since_epoch: Duration::from_secs(44),
-//             },
-//         );
-
-//         let state = State { images };
-
-//         let image_record_0 = ImageRecord {
-//             parent_id: None,
-//             created_since_epoch: Duration::from_secs(100),
-//             repository_tags: vec![RepositoryTag {
-//                 repository: String::from("alpine"),
-//                 tag: String::from("latest"),
-//             }],
-//         };
-
-//         let image_record_1 = ImageRecord {
-//             parent_id: Some(image_id_0.to_owned()),
-//             created_since_epoch: Duration::from_secs(101),
-//             repository_tags: vec![RepositoryTag {
-//                 repository: String::from("debian"),
-//                 tag: String::from("latest"),
-//             }],
-//         };
-
-//         let image_record_2 = ImageRecord {
-//             parent_id: Some(image_id_0.to_owned()),
-//             created_since_epoch: Duration::from_secs(102),
-//             repository_tags: vec![RepositoryTag {
-//                 repository: String::from("ubuntu"),
-//                 tag: String::from("latest"),
-//             }],
-//         };
-
-//         let mut image_records = HashMap::new();
-//         image_records.insert(image_id_0.to_owned(), image_record_0.clone());
-//         image_records.insert(image_id_1.to_owned(), image_record_1.clone());
-//         image_records.insert(image_id_2.to_owned(), image_record_2.clone());
-//         let image_ids_in_use = HashSet::new();
-//         let image_graph = construct_polyforest(&state, true, &image_records, &image_ids_in_use)?;
-
-//         assert_eq!(3, image_graph.len());
-
-//         assert_eq!(
-//             Some(&ImageNode {
-//                 image_record: image_record_0,
-//                 last_used_since_epoch: Duration::from_secs(44),
-//                 ancestors: 0,
-//             }),
-//             image_graph.get(image_id_0),
-//         );
-
-//         assert_eq!(
-//             Some(&ImageNode {
-//                 image_record: image_record_1,
-//                 last_used_since_epoch: Duration::from_secs(42),
-//                 ancestors: 1,
-//             }),
-//             image_graph.get(image_id_1),
-//         );
-
-//         assert_eq!(
-//             Some(&ImageNode {
-//                 image_record: image_record_2,
-//                 last_used_since_epoch: Duration::from_secs(44),
-//                 ancestors: 1,
-//             }),
-//             image_graph.get(image_id_2),
-//         );
-
-//         Ok(())
-//     }
-// }
+#[cfg(test)]
+mod tests {
+    use super::{
+        IMAGE_ID_CACHE_TTL, ImageIdCache, ImageNode, ImageRecord, LAST_USED_GRANULARITY,
+        RepositoryTag, Touch, construct_polyforest, parse_docker_date, touch_image,
+    };
+    use crate::{
+        run::default_engine,
+        state::{self, State},
+    };
+    use std::{
+        collections::{HashMap, HashSet},
+        io,
+        time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    };
+
+    #[test]
+    fn uninspectable_container_statuses_are_container_statuses() {
+        let engine = default_engine();
+        assert!(
+            engine
+                .get_uninspectable_container_statuses()
+                .iter()
+                .all(|status| engine.get_container_statuses().contains(status)),
+        );
+    }
+
+    // Resolve any image to a fixed ID, for testing `ImageIdCache`.
+    fn resolve_to(image_id: &str) -> impl FnOnce(&str) -> io::Result<String> {
+        move |_| Ok(image_id.to_owned())
+    }
+
+    #[test]
+    fn image_id_cache_hit() -> io::Result<()> {
+        let mut cache = ImageIdCache::new();
+        let now = Instant::now();
+
+        assert_eq!(cache.get("alpine", now, resolve_to("id-0"))?, "id-0");
+        assert_eq!(
+            cache.get("alpine", now + IMAGE_ID_CACHE_TTL / 2, |_| {
+                panic!("The cached ID should have been used.")
+            })?,
+            "id-0",
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn image_id_cache_expiry() -> io::Result<()> {
+        let mut cache = ImageIdCache::new();
+        let now = Instant::now();
+
+        assert_eq!(cache.get("alpine", now, resolve_to("id-0"))?, "id-0");
+        assert_eq!(
+            cache.get("alpine", now + IMAGE_ID_CACHE_TTL, resolve_to("id-1"))?,
+            "id-1",
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn image_id_cache_eviction() -> io::Result<()> {
+        let mut cache = ImageIdCache::new();
+        let now = Instant::now();
+
+        cache.get("alpine", now, resolve_to("id-0"))?;
+        cache.get("debian", now + IMAGE_ID_CACHE_TTL, resolve_to("id-1"))?;
+
+        assert_eq!(cache.entries.len(), 1);
+        assert!(cache.entries.contains_key("debian"));
+
+        Ok(())
+    }
+
+    #[test]
+    fn image_id_cache_clear() -> io::Result<()> {
+        let mut cache = ImageIdCache::new();
+        let now = Instant::now();
+
+        cache.get("alpine", now, resolve_to("id-0"))?;
+        cache.clear();
+
+        assert_eq!(cache.get("alpine", now, resolve_to("id-1"))?, "id-1");
+
+        Ok(())
+    }
+
+    #[test]
+    fn image_id_cache_error() {
+        let mut cache = ImageIdCache::new();
+        let now = Instant::now();
+
+        assert!(
+            cache
+                .get("alpine", now, |_| Err(io::Error::other("No such image.")))
+                .is_err(),
+        );
+        assert!(cache.entries.is_empty());
+    }
+
+    // Construct a state containing a single image with the given last-used timestamp.
+    fn state_with_image(image_id: &str, last_used_since_epoch: Duration) -> State {
+        let mut images = HashMap::new();
+        images.insert(
+            image_id.to_owned(),
+            state::Image {
+                parent_id: None,
+                last_used_since_epoch,
+            },
+        );
+        State { images }
+    }
+
+    #[test]
+    fn touch_image_recent() -> io::Result<()> {
+        let image_id = "sha256:fe6ac15c7fac4b9b3a4c7c6eba0b1c8e0e3d2b3a1b0c9d8e7f6a5b4c3d2e1f0a";
+        let last_used = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(io::Error::other)?;
+        let mut state = state_with_image(image_id, last_used);
+        let engine = default_engine();
+
+        assert_eq!(
+            touch_image(&mut state, image_id, false, engine.as_ref())?,
+            Touch::Unchanged
+        );
+        assert_eq!(state.images[image_id].last_used_since_epoch, last_used);
+
+        Ok(())
+    }
+
+    #[test]
+    fn touch_image_stale() -> io::Result<()> {
+        let image_id = "sha256:fe6ac15c7fac4b9b3a4c7c6eba0b1c8e0e3d2b3a1b0c9d8e7f6a5b4c3d2e1f0a";
+        let last_used = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(io::Error::other)?
+            .saturating_sub(LAST_USED_GRANULARITY);
+        let mut state = state_with_image(image_id, last_used);
+        let engine = default_engine();
+        assert_eq!(
+            touch_image(&mut state, image_id, false, engine.as_ref())?,
+            Touch::Updated
+        );
+        assert!(state.images[image_id].last_used_since_epoch > last_used);
+
+        Ok(())
+    }
+
+    #[test]
+    fn touch_image_future() -> io::Result<()> {
+        let image_id = "sha256:fe6ac15c7fac4b9b3a4c7c6eba0b1c8e0e3d2b3a1b0c9d8e7f6a5b4c3d2e1f0a";
+        let last_used = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(io::Error::other)?
+            + Duration::from_hours(1);
+        let mut state = state_with_image(image_id, last_used);
+        let engine = default_engine();
+
+        assert_eq!(
+            touch_image(&mut state, image_id, false, engine.as_ref())?,
+            Touch::Updated
+        );
+        assert!(state.images[image_id].last_used_since_epoch < last_used);
+
+        Ok(())
+    }
+
+    #[test]
+    fn parse_docker_date_valid() {
+        assert_eq!(
+            parse_docker_date("2022-02-25 12:53:30 -0800 PST").unwrap(),
+            Duration::from_secs(1_645_822_410),
+        );
+    }
+
+    #[test]
+    fn parse_docker_date_before_unix_epoch() {
+        assert_eq!(
+            parse_docker_date("0001-01-01 00:00:00 +0000 UTC").unwrap(),
+            Duration::ZERO,
+        );
+    }
+
+    #[test]
+    fn parse_docker_date_invalid() {
+        assert!(parse_docker_date("invalid").is_err());
+    }
+
+    #[test]
+    fn construct_polyforest_empty() -> io::Result<()> {
+        let state = State {
+            images: HashMap::new(),
+        };
+
+        let image_records = HashMap::new();
+        let image_ids_in_use = HashSet::new();
+        let image_graph = construct_polyforest(&state, true, &image_records, &image_ids_in_use)?;
+
+        assert_eq!(0, image_graph.len());
+
+        Ok(())
+    }
+
+    #[test]
+    fn construct_polyforest_single_image() -> io::Result<()> {
+        let image_id = "id-0";
+
+        let mut images = HashMap::new();
+        images.insert(
+            image_id.to_owned(),
+            state::Image {
+                parent_id: None,
+                last_used_since_epoch: Duration::from_secs(42),
+            },
+        );
+
+        let state = State { images };
+
+        let image_record = ImageRecord {
+            parent_id: None,
+            created_since_epoch: Duration::from_secs(100),
+            repository_tags: vec![RepositoryTag {
+                repository: String::from("alpine"),
+                tag: String::from("latest"),
+            }],
+        };
+
+        let mut image_records = HashMap::new();
+        image_records.insert(image_id.to_owned(), image_record.clone());
+        let image_ids_in_use = HashSet::new();
+        let image_graph = construct_polyforest(&state, true, &image_records, &image_ids_in_use)?;
+
+        assert_eq!(1, image_graph.len());
+
+        assert_eq!(
+            Some(&ImageNode {
+                image_record,
+                last_used_since_epoch: Duration::from_secs(42),
+                ancestors: 0,
+            }),
+            image_graph.get(image_id),
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn construct_polyforest_single_image_missing_state() -> io::Result<()> {
+        let image_id = "id-0";
+        let images = HashMap::new();
+        let state = State { images };
+
+        let image_record = ImageRecord {
+            parent_id: None,
+            created_since_epoch: Duration::from_secs(100),
+            repository_tags: vec![RepositoryTag {
+                repository: String::from("alpine"),
+                tag: String::from("latest"),
+            }],
+        };
+
+        let mut image_records = HashMap::new();
+        image_records.insert(image_id.to_owned(), image_record.clone());
+        let image_ids_in_use = HashSet::new();
+        let image_graph = construct_polyforest(&state, true, &image_records, &image_ids_in_use)?;
+
+        assert_eq!(1, image_graph.len());
+
+        assert_eq!(
+            Some(&ImageNode {
+                image_record,
+                last_used_since_epoch: Duration::from_secs(100),
+                ancestors: 0,
+            }),
+            image_graph.get(image_id),
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn construct_polyforest_parent_child_increasing_timestamps() -> io::Result<()> {
+        let image_id_0 = "id-0";
+        let image_id_1 = "id-1";
+
+        let mut images = HashMap::new();
+        images.insert(
+            image_id_0.to_owned(),
+            state::Image {
+                parent_id: None,
+                last_used_since_epoch: Duration::from_secs(42),
+            },
+        );
+        images.insert(
+            image_id_1.to_owned(),
+            state::Image {
+                parent_id: Some(image_id_0.to_owned()),
+                last_used_since_epoch: Duration::from_secs(43),
+            },
+        );
+
+        let state = State { images };
+
+        let image_record_0 = ImageRecord {
+            parent_id: None,
+            created_since_epoch: Duration::from_secs(100),
+            repository_tags: vec![RepositoryTag {
+                repository: String::from("alpine"),
+                tag: String::from("latest"),
+            }],
+        };
+
+        let image_record_1 = ImageRecord {
+            parent_id: Some(image_id_0.to_owned()),
+            created_since_epoch: Duration::from_secs(101),
+            repository_tags: vec![RepositoryTag {
+                repository: String::from("debian"),
+                tag: String::from("latest"),
+            }],
+        };
+
+        let mut image_records = HashMap::new();
+        image_records.insert(image_id_0.to_owned(), image_record_0.clone());
+        image_records.insert(image_id_1.to_owned(), image_record_1.clone());
+        let image_ids_in_use = HashSet::new();
+        let image_graph = construct_polyforest(&state, true, &image_records, &image_ids_in_use)?;
+
+        assert_eq!(2, image_graph.len());
+
+        assert_eq!(
+            Some(&ImageNode {
+                image_record: image_record_0,
+                last_used_since_epoch: Duration::from_secs(43),
+                ancestors: 0,
+            }),
+            image_graph.get(image_id_0),
+        );
+
+        assert_eq!(
+            Some(&ImageNode {
+                image_record: image_record_1,
+                last_used_since_epoch: Duration::from_secs(43),
+                ancestors: 1,
+            }),
+            image_graph.get(image_id_1),
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn construct_polyforest_parent_child_decreasing_timestamps() -> io::Result<()> {
+        let image_id_0 = "id-0";
+        let image_id_1 = "id-1";
+
+        let mut images = HashMap::new();
+        images.insert(
+            image_id_0.to_owned(),
+            state::Image {
+                parent_id: None,
+                last_used_since_epoch: Duration::from_secs(43),
+            },
+        );
+        images.insert(
+            image_id_1.to_owned(),
+            state::Image {
+                parent_id: Some(image_id_0.to_owned()),
+                last_used_since_epoch: Duration::from_secs(42),
+            },
+        );
+
+        let state = State { images };
+
+        let image_record_0 = ImageRecord {
+            parent_id: None,
+            created_since_epoch: Duration::from_secs(100),
+            repository_tags: vec![RepositoryTag {
+                repository: String::from("alpine"),
+                tag: String::from("latest"),
+            }],
+        };
+
+        let image_record_1 = ImageRecord {
+            parent_id: Some(image_id_0.to_owned()),
+            created_since_epoch: Duration::from_secs(101),
+            repository_tags: vec![RepositoryTag {
+                repository: String::from("debian"),
+                tag: String::from("latest"),
+            }],
+        };
+
+        let mut image_records = HashMap::new();
+        image_records.insert(image_id_0.to_owned(), image_record_0.clone());
+        image_records.insert(image_id_1.to_owned(), image_record_1.clone());
+        let image_ids_in_use = HashSet::new();
+        let image_graph = construct_polyforest(&state, true, &image_records, &image_ids_in_use)?;
+
+        assert_eq!(2, image_graph.len());
+
+        assert_eq!(
+            Some(&ImageNode {
+                image_record: image_record_0,
+                last_used_since_epoch: Duration::from_secs(43),
+                ancestors: 0,
+            }),
+            image_graph.get(image_id_0),
+        );
+
+        assert_eq!(
+            Some(&ImageNode {
+                image_record: image_record_1,
+                last_used_since_epoch: Duration::from_secs(42),
+                ancestors: 1,
+            }),
+            image_graph.get(image_id_1),
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn construct_polyforest_grandparent_parent_child_increasing_timestamps() -> io::Result<()> {
+        let image_id_0 = "id-0";
+        let image_id_1 = "id-1";
+        let image_id_2 = "id-2";
+
+        let mut images = HashMap::new();
+        images.insert(
+            image_id_0.to_owned(),
+            state::Image {
+                parent_id: None,
+                last_used_since_epoch: Duration::from_secs(42),
+            },
+        );
+        images.insert(
+            image_id_1.to_owned(),
+            state::Image {
+                parent_id: Some(image_id_0.to_owned()),
+                last_used_since_epoch: Duration::from_secs(43),
+            },
+        );
+        images.insert(
+            image_id_2.to_owned(),
+            state::Image {
+                parent_id: Some(image_id_1.to_owned()),
+                last_used_since_epoch: Duration::from_secs(44),
+            },
+        );
+
+        let state = State { images };
+
+        let image_record_0 = ImageRecord {
+            parent_id: None,
+            created_since_epoch: Duration::from_secs(100),
+            repository_tags: vec![RepositoryTag {
+                repository: String::from("alpine"),
+                tag: String::from("latest"),
+            }],
+        };
+
+        let image_record_1 = ImageRecord {
+            parent_id: Some(image_id_0.to_owned()),
+            created_since_epoch: Duration::from_secs(101),
+            repository_tags: vec![RepositoryTag {
+                repository: String::from("debian"),
+                tag: String::from("latest"),
+            }],
+        };
+
+        let image_record_2 = ImageRecord {
+            parent_id: Some(image_id_1.to_owned()),
+            created_since_epoch: Duration::from_secs(102),
+            repository_tags: vec![RepositoryTag {
+                repository: String::from("ubuntu"),
+                tag: String::from("latest"),
+            }],
+        };
+
+        let mut image_records = HashMap::new();
+        image_records.insert(image_id_0.to_owned(), image_record_0.clone());
+        image_records.insert(image_id_1.to_owned(), image_record_1.clone());
+        image_records.insert(image_id_2.to_owned(), image_record_2.clone());
+        let image_ids_in_use = HashSet::new();
+        let image_graph = construct_polyforest(&state, true, &image_records, &image_ids_in_use)?;
+
+        assert_eq!(3, image_graph.len());
+
+        assert_eq!(
+            Some(&ImageNode {
+                image_record: image_record_0,
+                last_used_since_epoch: Duration::from_secs(44),
+                ancestors: 0,
+            }),
+            image_graph.get(image_id_0),
+        );
+
+        assert_eq!(
+            Some(&ImageNode {
+                image_record: image_record_1,
+                last_used_since_epoch: Duration::from_secs(44),
+                ancestors: 1,
+            }),
+            image_graph.get(image_id_1),
+        );
+
+        assert_eq!(
+            Some(&ImageNode {
+                image_record: image_record_2,
+                last_used_since_epoch: Duration::from_secs(44),
+                ancestors: 2,
+            }),
+            image_graph.get(image_id_2),
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn construct_polyforest_grandparent_parent_child_decreasing_timestamps() -> io::Result<()> {
+        let image_id_0 = "id-0";
+        let image_id_1 = "id-1";
+        let image_id_2 = "id-2";
+
+        let mut images = HashMap::new();
+        images.insert(
+            image_id_0.to_owned(),
+            state::Image {
+                parent_id: None,
+                last_used_since_epoch: Duration::from_secs(44),
+            },
+        );
+        images.insert(
+            image_id_1.to_owned(),
+            state::Image {
+                parent_id: Some(image_id_0.to_owned()),
+                last_used_since_epoch: Duration::from_secs(43),
+            },
+        );
+        images.insert(
+            image_id_2.to_owned(),
+            state::Image {
+                parent_id: Some(image_id_1.to_owned()),
+                last_used_since_epoch: Duration::from_secs(42),
+            },
+        );
+
+        let state = State { images };
+
+        let image_record_0 = ImageRecord {
+            parent_id: None,
+            created_since_epoch: Duration::from_secs(100),
+            repository_tags: vec![RepositoryTag {
+                repository: String::from("alpine"),
+                tag: String::from("latest"),
+            }],
+        };
+
+        let image_record_1 = ImageRecord {
+            parent_id: Some(image_id_0.to_owned()),
+            created_since_epoch: Duration::from_secs(101),
+            repository_tags: vec![RepositoryTag {
+                repository: String::from("debian"),
+                tag: String::from("latest"),
+            }],
+        };
+
+        let image_record_2 = ImageRecord {
+            parent_id: Some(image_id_1.to_owned()),
+            created_since_epoch: Duration::from_secs(102),
+            repository_tags: vec![RepositoryTag {
+                repository: String::from("ubuntu"),
+                tag: String::from("latest"),
+            }],
+        };
+
+        let mut image_records = HashMap::new();
+        image_records.insert(image_id_0.to_owned(), image_record_0.clone());
+        image_records.insert(image_id_1.to_owned(), image_record_1.clone());
+        image_records.insert(image_id_2.to_owned(), image_record_2.clone());
+        let image_ids_in_use = HashSet::new();
+        let image_graph = construct_polyforest(&state, true, &image_records, &image_ids_in_use)?;
+
+        assert_eq!(3, image_graph.len());
+
+        assert_eq!(
+            Some(&ImageNode {
+                image_record: image_record_0,
+                last_used_since_epoch: Duration::from_secs(44),
+                ancestors: 0,
+            }),
+            image_graph.get(image_id_0),
+        );
+
+        assert_eq!(
+            Some(&ImageNode {
+                image_record: image_record_1,
+                last_used_since_epoch: Duration::from_secs(43),
+                ancestors: 1,
+            }),
+            image_graph.get(image_id_1),
+        );
+
+        assert_eq!(
+            Some(&ImageNode {
+                image_record: image_record_2,
+                last_used_since_epoch: Duration::from_secs(42),
+                ancestors: 2,
+            }),
+            image_graph.get(image_id_2),
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn construct_polyforest_multiple_children() -> io::Result<()> {
+        let image_id_0 = "id-0";
+        let image_id_1 = "id-1";
+        let image_id_2 = "id-2";
+
+        let mut images = HashMap::new();
+        images.insert(
+            image_id_0.to_owned(),
+            state::Image {
+                parent_id: None,
+                last_used_since_epoch: Duration::from_secs(43),
+            },
+        );
+        images.insert(
+            image_id_1.to_owned(),
+            state::Image {
+                parent_id: Some(image_id_0.to_owned()),
+                last_used_since_epoch: Duration::from_secs(42),
+            },
+        );
+        images.insert(
+            image_id_2.to_owned(),
+            state::Image {
+                parent_id: Some(image_id_0.to_owned()),
+                last_used_since_epoch: Duration::from_secs(44),
+            },
+        );
+
+        let state = State { images };
+
+        let image_record_0 = ImageRecord {
+            parent_id: None,
+            created_since_epoch: Duration::from_secs(100),
+            repository_tags: vec![RepositoryTag {
+                repository: String::from("alpine"),
+                tag: String::from("latest"),
+            }],
+        };
+
+        let image_record_1 = ImageRecord {
+            parent_id: Some(image_id_0.to_owned()),
+            created_since_epoch: Duration::from_secs(101),
+            repository_tags: vec![RepositoryTag {
+                repository: String::from("debian"),
+                tag: String::from("latest"),
+            }],
+        };
+
+        let image_record_2 = ImageRecord {
+            parent_id: Some(image_id_0.to_owned()),
+            created_since_epoch: Duration::from_secs(102),
+            repository_tags: vec![RepositoryTag {
+                repository: String::from("ubuntu"),
+                tag: String::from("latest"),
+            }],
+        };
+
+        let mut image_records = HashMap::new();
+        image_records.insert(image_id_0.to_owned(), image_record_0.clone());
+        image_records.insert(image_id_1.to_owned(), image_record_1.clone());
+        image_records.insert(image_id_2.to_owned(), image_record_2.clone());
+        let image_ids_in_use = HashSet::new();
+        let image_graph = construct_polyforest(&state, true, &image_records, &image_ids_in_use)?;
+
+        assert_eq!(3, image_graph.len());
+
+        assert_eq!(
+            Some(&ImageNode {
+                image_record: image_record_0,
+                last_used_since_epoch: Duration::from_secs(44),
+                ancestors: 0,
+            }),
+            image_graph.get(image_id_0),
+        );
+
+        assert_eq!(
+            Some(&ImageNode {
+                image_record: image_record_1,
+                last_used_since_epoch: Duration::from_secs(42),
+                ancestors: 1,
+            }),
+            image_graph.get(image_id_1),
+        );
+
+        assert_eq!(
+            Some(&ImageNode {
+                image_record: image_record_2,
+                last_used_since_epoch: Duration::from_secs(44),
+                ancestors: 1,
+            }),
+            image_graph.get(image_id_2),
+        );
+
+        Ok(())
+    }
+}

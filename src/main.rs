@@ -3,7 +3,7 @@ mod run;
 mod state;
 mod util;
 
-use crate::{format::CodeStr, run::Docker, run::Engine, run::Podman, run::run};
+use crate::{format::CodeStr, run::new_engine};
 use byte_unit::Byte;
 use chrono::Local;
 use clap::{ArgAction, Parser};
@@ -11,6 +11,7 @@ use env_logger::{Builder, fmt::style::Effects};
 use jiff::{SpanRelativeTo, fmt::friendly::SpanParser};
 use log::{LevelFilter, debug, error, info, warn};
 use regex::RegexSet;
+use run::{Engine, run};
 use std::{
     env,
     io::{self, IsTerminal, Write},
@@ -238,32 +239,7 @@ fn settings() -> io::Result<Settings> {
     // Read the threshold.
     let threshold = Threshold::from_str(&cli.threshold)?;
 
-    let engine: Box<dyn Engine> = match cli.engine.as_deref() {
-        Some(value) => match value.to_lowercase().as_str() {
-            "docker" => Box::new(Docker::new(cli.cmd.unwrap_or(String::from("docker")))),
-            "podman" => Box::new(Podman::new(cli.cmd.unwrap_or(String::from("podman")))),
-            &_ => {
-                println!("Uknown engine type '{value}'");
-                exit(1);
-            }
-        },
-        None => {
-            if run_command!(vec!["docker"], "--version")
-                .map(|output| output.status.success())
-                .unwrap_or(false)
-            {
-                Box::new(Docker::new(cli.cmd.unwrap_or(String::from("docker"))))
-            } else if run_command!(vec!["podman"], "--version")
-                .map(|output| output.status.success())
-                .unwrap_or(false)
-            {
-                Box::new(Podman::new(cli.cmd.unwrap_or(String::from("podman"))))
-            } else {
-                println!("can find neither `docker` nor `podman` on this system.");
-                exit(1);
-            }
-        }
-    };
+    let engine = new_engine(cli.engine.clone(), cli.cmd.clone());
 
     Ok(Settings {
         deletion_chunk_size,
