@@ -4,10 +4,9 @@ mod state;
 
 use crate::{format::CodeStr, run::run};
 use byte_unit::Byte;
-use chrono::Local;
 use clap::{ArgAction, Parser};
 use env_logger::{Builder, fmt::style::Effects};
-use jiff::{SpanRelativeTo, fmt::friendly::SpanParser};
+use jiff::{SpanRelativeTo, ZonedDateTime, fmt::friendly::SpanParser};
 use log::{LevelFilter, debug, error, info, warn};
 use regex::RegexSet;
 use std::{
@@ -169,7 +168,7 @@ fn set_up_logging() {
             writeln!(
                 buf,
                 "{style}[{} {}]{style:#} {}",
-                Local::now().format("%Y-%m-%d %H:%M:%S %:z"),
+                ZonedDateTime::now().strftime("%Y-%m-%d %H:%M:%S %:z"),
                 record.level(),
                 record.args(),
             )

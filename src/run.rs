@@ -4,7 +4,7 @@ use crate::{
     state::{self, State},
 };
 use byte_unit::{Byte, UnitType};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use log::{debug, error, info, trace};
 use regex::RegexSet;
 use serde::{Deserialize, Serialize};
@@ -572,7 +572,7 @@ fn touch_image(state: &mut State, image_id: &str, verbose: bool) -> io::Result<T
 // Parse the non-standard timestamp format Docker uses for `docker image ls`.
 // Example input: "2017-12-20 16:30:49 -0500 EST".
 fn parse_docker_date(timestamp: &str) -> io::Result<Duration> {
-    // Chrono can't read the "EST", so remove it before parsing.
+    // Time zone abbreviations like "EST" are ambiguous, so remove it before parsing.
     let timestamp_without_timezone_triad = timestamp
         .trim()
         .rsplitn(2, ' ')
@@ -580,16 +580,14 @@ fn parse_docker_date(timestamp: &str) -> io::Result<Duration> {
         .ok_or_else(|| io::Error::other("Failed to remove timezone string."))?;
 
     // Parse the date and convert it into a duration since the UNIX epoch.
-    let duration =
-        match DateTime::parse_from_str(timestamp_without_timezone_triad, "%Y-%m-%d %H:%M:%S %z") {
-            Ok(datetime) => datetime.signed_duration_since(DateTime::<Utc>::UNIX_EPOCH),
-            Err(error) => return Err(io::Error::other(error)),
-        };
+    let duration = Timestamp::strptime("%Y-%m-%d %H:%M:%S %z", timestamp_without_timezone_triad)
+        .map_err(io::Error::other)?
+        .as_duration();
 
     // Convert the duration into a `std::time::Duration`. If the duration is negative, it will be
     // clamped to zero. This can occur when building images with `kaniko --reproducible`, as the
     // resulting images have `0001-01-01 00:00:00 +0000 UTC` for their creation timestamp.
-    Ok(duration.to_std().unwrap_or(Duration::ZERO))
+    Ok(Duration::try_from(duration).unwrap_or(Duration::ZERO))
 }
 
 // Construct a polyforest of image nodes that reflects their parent-child relationships.
