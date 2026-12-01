@@ -1,7 +1,6 @@
 mod format;
 mod run;
 mod state;
-mod util;
 
 use crate::{format::CodeStr, run::new_engine};
 use byte_unit::Byte;
@@ -113,7 +112,7 @@ struct Cli {
     #[arg(
         short,
         long,
-        help = "Set the maximum amount of space to use for Docker images",
+        help = "Set the maximum amount of space to use for images",
         default_value = DEFAULT_THRESHOLD
     )]
     threshold: String,
@@ -147,7 +146,8 @@ struct Cli {
         short,
         long,
         value_name = "ENGINE",
-        help = "Specify an engine to use when interacting with the image store. When unspecified, Docuum will attempt to figure out which one is installed."
+        help = "Specify an engine to use when interacting with the image store. \
+                When unspecified, Docuum will attempt to figure out which one is installed."
     )]
     engine: Option<String>,
 
@@ -155,7 +155,8 @@ struct Cli {
         short,
         long,
         value_name = "CMD",
-        help = "Specify a custom command to use when interacting with the image store (i.e. using `sudo podman` rather than `podman`)"
+        help = "Specify a custom command to use when interacting with the image store \
+                (i.e. using `sudo podman` rather than `podman`)"
     )]
     cmd: Option<String>,
 }
@@ -186,11 +187,9 @@ fn set_up_logging() {
 
             writeln!(
                 buf,
-                "{style}[{} {} ({}:{})]{style:#} {}",
+                "{style}[{} {}]{style:#} {}",
                 ZonedDateTime::now().strftime("%Y-%m-%d %H:%M:%S %:z"),
                 record.level(),
-                record.file().unwrap_or("unknown"),
-                record.line().unwrap_or(0),
                 record.args(),
             )
         })
@@ -329,7 +328,7 @@ fn main() {
         |state| (state, false),
     );
 
-    // Stream Docker events and vacuum when necessary. Restart if an error occurs.
+    // Stream Docker or Podman events and vacuum when necessary. Restart if an error occurs.
     loop {
         // This will run until an error occurs (it never returns `Ok`).
         if let Err(error) = run(&settings, &mut state, &mut first_run, &destructors) {

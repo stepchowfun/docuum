@@ -3,7 +3,6 @@ use crate::{
     format::CodeStr,
     state::{self, State},
 };
-use crate::{run_command, spawn_command};
 use byte_unit::{Byte, UnitType};
 use jiff::Timestamp;
 use log::{debug, error, info, trace, warn};
@@ -13,7 +12,6 @@ use std::{
     cmp::max,
     collections::{HashMap, HashSet, hash_map::Entry},
     io::{self, BufRead, BufReader, Error, ErrorKind},
-    ops::Deref,
     process::{Command, Stdio, exit},
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -25,8 +23,8 @@ use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
 use sysinfo::{Disk, Disks};
 
-// When querying Docker for the image IDs corresponding to a list of container IDs, this is the
-// maximum number of container IDs to query at once.
+// When querying Docker or Podman for the image IDs corresponding to a list of
+// container IDs, this is the maximum number of container IDs to query at once.
 const CONTAINER_IDS_CHUNK_SIZE: usize = 100;
 
 // Expire cached container image IDs if the event stream misses a container removal. This exceeds
@@ -41,6 +39,8 @@ const LAST_USED_GRANULARITY: Duration = Duration::from_mins(1);
 type Destructor = Box<dyn FnOnce() + Send>;
 type Destructors = Arc<Mutex<Vec<Destructor>>>;
 
+// Select an explicit backend without probing. Otherwise inspect the `--version` output.
+// With no override, try Docker before Podman. An unknown engine or failed detection exits.
 pub fn new_engine(engine: Option<String>, cmd: Option<String>) -> Box<dyn Engine> {
     if let Some(value) = engine {
         match value.to_lowercase().as_str() {
@@ -61,11 +61,13 @@ pub fn new_engine(engine: Option<String>, cmd: Option<String>) -> Box<dyn Engine
             let Ok(parts) = shell_words::split(&command) else {
                 continue;
             };
-            if parts.is_empty() {
-                continue;
-            }
 
-            let Ok(output) = run_command!(parts, "--version") else {
+            // Probe only the command prefix; its version output selects the backend
+            let candidate = Docker { cmd: parts };
+            let Ok(output) = candidate
+                .engine_command(&["--version"])
+                .and_then(|mut command| command.stderr(Stdio::inherit()).output())
+            else {
                 continue;
             };
             if !output.status.success() {
@@ -75,10 +77,10 @@ pub fn new_engine(engine: Option<String>, cmd: Option<String>) -> Box<dyn Engine
             let version = String::from_utf8_lossy(&output.stdout);
             for line in version.lines().map(str::trim_start) {
                 if line.starts_with("Docker version ") {
-                    return Box::new(Docker::new(&command));
+                    return Box::new(candidate);
                 }
                 if line.starts_with("podman version ") {
-                    return Box::new(Podman::new(&command));
+                    return Box::new(Podman { cmd: candidate.cmd });
                 }
             }
         }
@@ -97,6 +99,7 @@ pub fn default_engine() -> Box<dyn Engine> {
 
 pub type EventStream<'a> = Box<dyn Iterator<Item = io::Result<Event>> + 'a>;
 
+// Shared interface for the Docker and Podman backends
 pub trait Engine {
     fn get_uninspectable_container_statuses(&self) -> &'static [&'static str];
     fn get_container_statuses(&self) -> &'static [&'static str];
@@ -105,17 +108,30 @@ pub trait Engine {
     fn parent_id(&self, state: &State, image_id: &str) -> io::Result<Option<String>>;
     fn delete_image(&self, image: &str, image_record: &ImageRecord) -> io::Result<()>;
     fn read_events(&self, destructors: &Destructors) -> io::Result<EventStream<'_>>;
-    // Ask Docker for the ID of an image.
+
+    // Append the operation's arguments to the engine prefix and log at trace level
+    // Return an error if the prefix has no executable
+    // Leave process startup and stream handling to the caller
+    fn engine_command(&self, args: &[&str]) -> io::Result<Command> {
+        let (program, fixed_args) = self
+            .get_cmd()
+            .split_first()
+            .filter(|(program, _)| !program.is_empty())
+            .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "Missing engine executable."))?;
+
+        let mut command = Command::new(program);
+        command.args(fixed_args).args(args);
+        trace!("Engine command: {command:?}");
+        Ok(command)
+    }
+
+    // Ask for the ID of an image.
     fn image_id(&self, image: &str) -> io::Result<String> {
-        // Query Docker for the image ID.
-        let output = run_command!(
-            self.get_cmd(),
-            "image",
-            "inspect",
-            "--format",
-            "{{.ID}}",
-            image
-        )?;
+        // Query for the image ID
+        let output = self
+            .engine_command(&["image", "inspect", "--format", "{{.ID}}", image])?
+            .stderr(Stdio::inherit())
+            .output()?;
 
         // Ensure the command succeeded.
         if !output.status.success() {
@@ -136,6 +152,7 @@ pub trait Engine {
         })
     }
 
+    // Normalize Podman's unprefixed image IDs to the `sha256:` form
     fn normalize_image_id(&self, id: &str) -> Option<String> {
         let id = id.trim();
         let hash = id.strip_prefix("sha256:").unwrap_or(id);
@@ -145,18 +162,20 @@ pub trait Engine {
         Some(format!("sha256:{}", hash.to_ascii_lowercase()))
     }
 
-    // Query Docker for all the images.
+    // Query for all the images
     fn list_image_records(&self, state: &State) -> io::Result<HashMap<String, ImageRecord>> {
         // Get the IDs and creation timestamps of all the images.
-        let output = run_command!(
-            self.get_cmd(),
-            "image",
-            "ls",
-            "--all",
-            "--no-trunc",
-            "--format",
-            "{{.ID}}\\t{{.Repository}}\\t{{.Tag}}\\t{{.CreatedAt}}",
-        )?;
+        let output = self
+            .engine_command(&[
+                "image",
+                "ls",
+                "--all",
+                "--no-trunc",
+                "--format",
+                "{{.ID}}\\t{{.Repository}}\\t{{.Tag}}\\t{{.CreatedAt}}",
+            ])?
+            .stderr(Stdio::inherit())
+            .output()?;
 
         // Ensure the command succeeded.
         if !output.status.success() {
@@ -186,6 +205,7 @@ pub trait Engine {
                     .normalize_image_id(id)
                     .ok_or_else(|| Error::new(ErrorKind::InvalidData, "Invalid image ID"))?;
 
+                // Keep all tags for `--keep` matching and Podman removal.
                 match image_records.entry(normal_id.clone()) {
                     Entry::Occupied(mut entry) => {
                         (entry.get_mut()).repository_tags.push(repository_tag);
@@ -209,32 +229,24 @@ pub trait Engine {
     }
 
     fn image_ids_in_use(&self) -> io::Result<HashSet<String>> {
-        // Query Docker for all the container IDs.
-        let container_ids_output = Command::new(&self.get_cmd()[0])
-            .args(&self.get_cmd()[1..])
-            .args(
-                ["container", "ls", "--all"]
-                    .into_iter()
-                    .map(std::string::ToString::to_string)
-                    .chain(
-                        self.get_container_statuses()
-                            .iter()
-                            .filter(|&&status| {
-                                !self
-                                    .get_uninspectable_container_statuses()
-                                    .contains(&status)
-                            })
-                            .flat_map(|&status| {
-                                [String::from("--filter"), format!("status={status}")]
-                            }),
-                    )
-                    .chain(
-                        ["--no-trunc", "--format", "{{.ID}}"]
-                            .into_iter()
-                            .map(std::string::ToString::to_string),
-                    )
-                    .collect::<Vec<String>>(),
+        // Query for the IDs of inspectable containers
+        let status_filters = self
+            .get_container_statuses()
+            .iter()
+            .filter(|status| !self.get_uninspectable_container_statuses().contains(status))
+            .map(|status| format!("status={status}"))
+            .collect::<Vec<_>>();
+        let list_args = ["container", "ls", "--all"]
+            .into_iter()
+            .chain(
+                status_filters
+                    .iter()
+                    .flat_map(|status| ["--filter", status.as_str()]),
             )
+            .chain(["--no-trunc", "--format", "{{.ID}}"])
+            .collect::<Vec<_>>();
+        let container_ids_output = self
+            .engine_command(&list_args)?
             .stderr(Stdio::inherit())
             .output()?;
 
@@ -261,18 +273,16 @@ pub trait Engine {
                     .collect::<Vec<_>>()
             })?;
 
-        // Group the container IDs into chunks and query Docker for the image IDs for each chunk.
+        // Group the container IDs into chunks and query the engine for the image IDs
         let mut image_ids = HashSet::new();
         for chunk in container_ids.chunks(CONTAINER_IDS_CHUNK_SIZE) {
-            // Query Docker for the image IDs for this chunk.
-            let image_ids_output = Command::new(&self.get_cmd()[0])
-                .args(&self.get_cmd()[1..])
-                .args(
-                    ["container", "inspect", "--format", "{{.Image}}"]
-                        .iter()
-                        .map(Deref::deref)
-                        .chain(chunk.iter().map(AsRef::as_ref)),
-                )
+            // Query the engine for the image IDs for this chunk. !DOCME
+            let inspect_args = ["container", "inspect", "--format", "{{.Image}}"]
+                .into_iter()
+                .chain(chunk.iter().map(String::as_str))
+                .collect::<Vec<_>>();
+            let image_ids_output = self
+                .engine_command(&inspect_args)?
                 .stderr(Stdio::inherit())
                 .output()?;
 
@@ -299,10 +309,13 @@ pub trait Engine {
         Ok(image_ids)
     }
 
-    // Get the total space used by Docker images.
+    // Get the total space used by images
     #[expect(clippy::map_err_ignore)]
     fn space_usage(&self) -> io::Result<Byte> {
-        let output = run_command!(self.get_cmd(), "system", "df", "--format", "{{json .}}")?;
+        let output = self
+            .engine_command(&["system", "df", "--format", "{{json .}}"])?
+            .stderr(Stdio::inherit())
+            .output()?;
 
         // Ensure the command succeeded.
         if !output.status.success() {
@@ -351,14 +364,16 @@ pub trait Engine {
         container_id: &str,
         event_image: Option<&str>,
     ) -> io::Result<String> {
-        let output = run_command!(
-            self.get_cmd(),
-            "container",
-            "inspect",
-            "--format",
-            "{{.Image}}",
-            container_id,
-        )?;
+        let output = self
+            .engine_command(&[
+                "container",
+                "inspect",
+                "--format",
+                "{{.Image}}",
+                container_id,
+            ])?
+            .stderr(Stdio::inherit())
+            .output()?;
 
         if !output.status.success() {
             // Exit events can outlive an automatically removed container.
@@ -388,6 +403,7 @@ pub struct Docker {
     cmd: Vec<String>,
 }
 
+// Adapt Podman's storage accounting, image removal, and event format
 pub struct Podman {
     cmd: Vec<String>,
 }
@@ -401,6 +417,7 @@ impl Docker {
 }
 
 impl Podman {
+    // Accept wrapper arguments as part of the Podman command prefix
     pub fn new(cmd: &str) -> Podman {
         Podman {
             cmd: shell_words::split(cmd).unwrap_or(vec![String::from("podman")]),
@@ -438,10 +455,8 @@ impl Engine for Docker {
             return Ok(image.parent_id.clone());
         }
 
-        let command = self.get_cmd();
-        let output = Command::new(&command[0])
-            .args(&command[1..])
-            .args(["image", "inspect", "--format", "{{.Parent}}", image_id])
+        let output = self
+            .engine_command(&["image", "inspect", "--format", "{{.Parent}}", image_id])?
             .output()?;
 
         // Ensure the command succeeded.
@@ -486,14 +501,11 @@ impl Engine for Docker {
     fn delete_image(&self, image: &str, _: &ImageRecord) -> io::Result<()> {
         info!("Deleting image {}\u{2026}", image.code_str());
 
-        let child = spawn_command!(
-            self.get_cmd(),
-            "image",
-            "rm",
-            "--force",
-            "--no-prune",
-            image
-        )?;
+        let child = self
+            .engine_command(&["image", "rm", "--force", "--no-prune", image])?
+            .stderr(Stdio::inherit())
+            .stdout(Stdio::piped())
+            .spawn()?;
 
         // Ensure the command succeeded.
         if !child.wait_with_output()?.status.success() {
@@ -511,8 +523,11 @@ impl Engine for Docker {
         destructors: &Arc<Mutex<Vec<Box<dyn FnOnce() + Send>>>>,
     ) -> io::Result<EventStream<'_>> {
         // Spawn `docker system events --format '{{json .}}'`.
-        let mut child =
-            spawn_command!(self.get_cmd(), "system", "events", "--format", "{{json .}}")?;
+        let mut child = self
+            .engine_command(&["system", "events", "--format", "{{json .}}"])?
+            .stderr(Stdio::inherit())
+            .stdout(Stdio::piped())
+            .spawn()?;
 
         // Buffer the data as we read it line-by-line. The `unwrap` is safe due to [ref:stdout].
         let reader = BufReader::new(
@@ -532,6 +547,7 @@ impl Engine for Docker {
             }
         }));
 
+        // The integration test waits for this log [tag:listening_for_docker_events]
         info!("Listening for Docker events\u{2026}");
 
         let mut container_images = ImageIdCache::new();
@@ -541,6 +557,7 @@ impl Engine for Docker {
                 Err(error) => return Some(Err(error)),
             };
 
+            // The integration test uses these logs to synchronize [tag:incoming_event]
             trace!("Incoming event: {}", line.code_str());
 
             match serde_json::from_str::<DockerEvent>(&line) {
@@ -631,63 +648,13 @@ impl Engine for Podman {
     fn get_root(&self) -> String {
         String::from("{{.Store.GraphRoot}}")
     }
-    // Get the ID of the parent of an image (if the parent exists), querying Docker if necessary.
+    // Treat Podman images as independent nodes rather than querying parent metadata
     fn parent_id(&self, _state: &State, _image_id: &str) -> io::Result<Option<String>> {
-        // no need for parent shit in podman
         Ok(None)
-        // // If we already know the parent, just return it.
-        // if let Some(image) = state.images.get(image_id) {
-        //     return Ok(image.parent_id.clone());
-        // }
-
-        // let output = run_command!(
-        //     "podman",
-        //     "image",
-        //     "inspect",
-        //     "--format",
-        //     "{{.Parent}}",
-        //     image_id
-        // )?;
-
-        // // Ensure the command succeeded.
-        // if !output.status.success() {
-        //     // [tag:missing_parent_behavior] When the image doesn't have a
-        //     // `Parent`, Docker Engine API v1.52 (which ships with Docker Engine
-        //     // v29.0) and higher omit it. Previous versions return empty string.
-        //     if let Ok(output_err) = String::from_utf8(output.stderr) {
-        //         if output_err.contains("map has no entry for key \"Parent\"") {
-        //             return Ok(None);
-        //         }
-
-        //         return Err(io::Error::other(format!(
-        //             "{}Unable to determine ID of the parent of image {}.",
-        //             output_err,
-        //             image_id.code_str(),
-        //         )));
-        //     }
-
-        //     return Err(io::Error::other(format!(
-        //         "Unable to determine ID of the parent of image {}.",
-        //         image_id.code_str(),
-        //     )));
-        // }
-
-        // // Interpret the output bytes as UTF-8 and trim any leading/trailing whitespace.
-        // String::from_utf8(output.stdout)
-        //     .map(|output| {
-        //         let trimmed_output = output.trim();
-
-        //         // [ref:missing_parent_behavior] Does the image even have a parent?
-        //         if trimmed_output.is_empty() {
-        //             None
-        //         } else {
-        //             Some(trimmed_output.to_owned())
-        //         }
-        //     })
-        //     .map_err(io::Error::other)
     }
 
-    // Delete a Docker image.
+    // Untag all but the first listed name before attempting removal without `--force`
+    // If an untag or the removal fails, attempt to restore the tags we untagged
     fn delete_image(&self, image: &str, image_record: &ImageRecord) -> io::Result<()> {
         error!("image record {image_record:#?}");
         info!("Deleting image {}\u{2026}", image.code_str());
@@ -698,7 +665,10 @@ impl Engine for Podman {
                 let tag = format!("{}:{}", repo.repository, repo.tag);
                 trace!("untagging {tag} from image {image}");
 
-                let output = run_command!(self.get_cmd(), "untag", image, tag.as_str())?;
+                let output = self
+                    .engine_command(&["untag", image, tag.as_str()])?
+                    .stderr(Stdio::inherit())
+                    .output()?;
                 if !output.status.success() {
                     return Err(io::Error::other(format!(
                         "Unable to untag {tag} from image {image} ({}).",
@@ -708,7 +678,11 @@ impl Engine for Podman {
                 removed_tags.push(tag);
             }
 
-            let child = spawn_command!(self.get_cmd(), "image", "rm", "--no-prune", image)?;
+            let child = self
+                .engine_command(&["image", "rm", "--no-prune", image])?
+                .stderr(Stdio::inherit())
+                .stdout(Stdio::piped())
+                .spawn()?;
 
             if !child.wait_with_output()?.status.success() {
                 return Err(io::Error::other(format!(
@@ -732,11 +706,14 @@ impl Engine for Podman {
         &self,
         destructors: &Arc<Mutex<Vec<Box<dyn FnOnce() + Send>>>>,
     ) -> io::Result<EventStream<'_>> {
-        // Spawn `docker system events --format '{{json .}}'`.
-        let mut child =
-            spawn_command!(self.get_cmd(), "system", "events", "--format", "{{json .}}")?;
-
         // Buffer the data as we read it line-by-line. The `unwrap` is safe due to [ref:stdout].
+        let mut child = self
+            .engine_command(&["system", "events", "--format", "{{json .}}"])?
+            .stderr(Stdio::inherit())
+            .stdout(Stdio::piped())
+            .spawn()?;
+
+        // Read JSON lines from the listener's piped stdout
         let reader = BufReader::new(
             child
                 .stdout
@@ -761,8 +738,12 @@ impl Engine for Podman {
 }
 
 impl Podman {
+    // Distinguish an absent image or tag (exit code 1) from a failed existence check
     fn image_exists(&self, image: &str) -> io::Result<bool> {
-        let output = run_command!(self.get_cmd(), "image", "exists", image)?;
+        let output = self
+            .engine_command(&["image", "exists", image])?
+            .stderr(Stdio::inherit())
+            .output()?;
         match output.status.code() {
             Some(0) => Ok(true),
             Some(1) => Ok(false),
@@ -773,6 +754,7 @@ impl Podman {
         }
     }
 
+    // Attempt restoration only if the image still exists and the tag is still free
     fn restore_image_tags(&self, image: &str, removed_tags: &[String]) {
         if removed_tags.is_empty() {
             return;
@@ -800,7 +782,10 @@ impl Podman {
                 }
             }
 
-            match run_command!(self.get_cmd(), "tag", image, tag.as_str()) {
+            match self
+                .engine_command(&["tag", image, tag.as_str()])
+                .and_then(|mut command| command.stderr(Stdio::inherit()).output())
+            {
                 Ok(output) if output.status.success() => {
                     debug!("Restored tag {tag} on image {image}.");
                 }
@@ -813,6 +798,7 @@ impl Podman {
         }
     }
 
+    // Emit a deletion only after confirming the image is absent from the store
     fn removed_image_event(&self, id: &str) -> Option<Event> {
         let id = self.normalize_image_id(id)?;
 
@@ -831,6 +817,8 @@ impl Podman {
         }
     }
 
+    // Translate supported Podman events into the shared event format
+    // Skip malformed or unrelated records, but forward read errors so the caller retries
     fn parse_events<'a>(
         &'a self,
         reader: impl BufRead + 'a,
@@ -889,6 +877,7 @@ impl Podman {
                                     return None;
                                 }
                             };
+                            // Map Podman's `died` to the shared `die` action
                             let mut action = event.status;
                             if action == "died" {
                                 action = String::from("die");
@@ -906,6 +895,7 @@ impl Podman {
                     },
                     "build" => match serde_json::from_str::<PodmanCreateEvent>(&line) {
                         Ok(event) => {
+                            // Build records put the image ID in `Name`
                             let Some(image_id) = self.normalize_image_id(&event.name) else {
                                 debug!(
                                     "Skipping Podman build event with invalid image ID {:?}",
@@ -970,7 +960,7 @@ struct DockerEventActorAttributes {
     image: Option<String>,
 }
 
-// A Docker event (a line of output from `docker system events --format '{{json .}}'`)
+// Podman image events carry the image ID and action in top-level fields
 #[derive(Deserialize, Serialize, Debug)]
 pub struct PodmanImageEvent {
     #[serde(rename = "Type")]
@@ -983,6 +973,7 @@ pub struct PodmanImageEvent {
     id: String,
 }
 
+// Podman lifecycle events carry the container ID and may also name its image
 #[derive(Deserialize, Serialize, Debug)]
 pub struct PodmanContainerEvent {
     #[serde(rename = "Type")]
@@ -998,6 +989,7 @@ pub struct PodmanContainerEvent {
     image: Option<String>,
 }
 
+// Read the common Podman fields before decoding the action-specific payload
 #[derive(Deserialize, Serialize, Debug)]
 struct PodmanStatus {
     #[serde(rename = "Type")]
@@ -1008,7 +1000,7 @@ struct PodmanStatus {
     id: Option<String>,
 }
 
-// A Docker event (a line of output from `docker system events --format '{{json .}}'`)
+// Podman build events put the resulting image ID in `Name`
 #[derive(Deserialize, Serialize, Debug)]
 pub struct PodmanCreateEvent {
     #[serde(rename = "Type")]
@@ -1033,7 +1025,7 @@ pub struct ImageEvent {
     id: String,
 }
 
-// A line of output from `docker system df --format '{{json .}}'`
+// A line of output from `system df --format '{{json .}}'` on Docker or Podman
 #[derive(Deserialize, Serialize, Debug)]
 struct SpaceRecord {
     #[serde(rename = "Type")]
@@ -1055,7 +1047,7 @@ struct RepositoryTag {
     tag: String,
 }
 
-// This is the information Docker reports about each image when listing images. Note that the image
+// This is the information the engine reports when listing images. Note that the image
 // ID is not included here because this struct will be used as the value type for a `HashMap` for
 // which the key type is the image ID.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1127,16 +1119,13 @@ impl ImageIdCache {
         self.entries.clear();
     }
 }
-// Determine Docker's root directory.
+// Read `DockerRootDir` or Podman's `Store.GraphRoot` from the selected backend
 #[cfg(target_os = "linux")]
 fn docker_root_dir(engine: &dyn Engine) -> io::Result<PathBuf> {
-    let output = run_command!(
-        engine.get_cmd(),
-        "system",
-        "info",
-        "--format",
-        &engine.get_root(),
-    )?;
+    let output = engine
+        .engine_command(&["system", "info", "--format", &engine.get_root()])?
+        .stderr(Stdio::inherit())
+        .output()?;
 
     // Ensure the command succeeded.
     if !output.status.success() {
@@ -1163,7 +1152,7 @@ fn get_disk_by_file<'a>(disks: &'a [Disk], path: &Path) -> io::Result<&'a Disk> 
         })
 }
 
-// Find size of filesystem on which docker root directory is stored.
+// Find size of filesystem on which the engine's storage root is located
 #[cfg(target_os = "linux")]
 fn docker_root_dir_filesystem_size(engine: &dyn Engine) -> io::Result<Byte> {
     let root_dir = docker_root_dir(engine)?;
@@ -1559,7 +1548,7 @@ fn vacuum(
     Ok(())
 }
 
-// Stream Docker events and vacuum when necessary.
+// Stream Docker or Podman events and vacuum when necessary
 #[expect(clippy::type_complexity)]
 pub fn run(
     settings: &Settings,
@@ -1626,9 +1615,7 @@ pub fn run(
             continue;
         }
         if event.action == "untag" {
-            // since delete don't increase the image space usage we don't care about them
-            info!("got untag event");
-            info!("{:?}", settings.engine.space_usage());
+            // Untagging does not increase image space usage
             continue;
         }
         if event.r#type != "container" && event.r#type != "image" {
@@ -1657,7 +1644,7 @@ pub fn run(
         debug!("Going back to sleep\u{2026}");
     }
 
-    // The `for` loop above will only terminate if something happened to `docker system events`.
+    // The `for` loop above will only terminate if the engine's event stream stops
     Err(io::Error::other(format!(
         "{} terminated.",
         "docker system events".code_str(),
@@ -1667,8 +1654,9 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::{
-        Event, IMAGE_ID_CACHE_TTL, ImageIdCache, ImageNode, ImageRecord, LAST_USED_GRANULARITY,
-        Podman, RepositoryTag, Touch, construct_polyforest, parse_docker_date, touch_image,
+        Docker, Engine, Event, IMAGE_ID_CACHE_TTL, ImageIdCache, ImageNode, ImageRecord,
+        LAST_USED_GRANULARITY, Podman, RepositoryTag, Touch, construct_polyforest,
+        parse_docker_date, touch_image,
     };
     use crate::{
         run::default_engine,
@@ -1676,9 +1664,45 @@ mod tests {
     };
     use std::{
         collections::{HashMap, HashSet},
+        ffi::OsStr,
         io,
         time::{Duration, Instant, SystemTime, UNIX_EPOCH},
     };
+
+    #[test]
+    fn engine_command_preserves_prefix_arguments() -> io::Result<()> {
+        let docker = Docker::new("sudo docker --context 'test context'");
+        let podman = Podman::new("sudo podman --connection 'test context'");
+        let backends: [(&dyn Engine, [&str; 5]); 2] = [
+            (
+                &docker,
+                ["docker", "--context", "test context", "image", "ls"],
+            ),
+            (
+                &podman,
+                ["podman", "--connection", "test context", "image", "ls"],
+            ),
+        ];
+
+        for (engine, expected_args) in backends {
+            let command = engine.engine_command(&["image", "ls"])?;
+            assert_eq!(command.get_program(), OsStr::new("sudo"));
+            assert_eq!(
+                command.get_args().collect::<Vec<_>>(),
+                expected_args.map(OsStr::new),
+            );
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn engine_command_rejects_missing_executable() {
+        for engine in [Docker::new(""), Docker::new("''")] {
+            let error = engine.engine_command(&["--version"]).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        }
+    }
 
     #[test]
     fn podman_container_commit_requests_an_image_rescan() {

@@ -1,8 +1,8 @@
-# Docuum: LRU eviction of Docker images
+# Docuum: LRU eviction of Docker and Podman images
 
 [![Build status](https://github.com/stepchowfun/docuum/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/stepchowfun/docuum/actions?query=branch%3Amain)
 
-*Docuum* performs least recently used (LRU) eviction of Docker images to keep the disk usage below a given threshold.
+_Docuum_ performs least recently used (LRU) eviction of Docker and Podman images to keep the disk usage below a given threshold.
 
 Docker's built-in `docker image prune --all --filter until=…` command serves a similar purpose. However, the built-in solution isn't ideal since it uses the image creation time, rather than the last usage time, to determine which images to remove. That means it can delete frequently used images, which may be expensive to rebuild or time-consuming to pull.
 
@@ -12,15 +12,15 @@ Docuum is used by Netflix (on its production Kubernetes nodes) and Airbnb (on it
 
 ## How it works
 
-[Docker doesn't record when an image was last used.](https://github.com/moby/moby/issues/4237) To work around this, Docuum listens for notifications via `docker system events` to learn when images are used. It maintains a small piece of state in a local data directory (see [this](https://docs.rs/dirs/3.0.2/dirs/fn.data_local_dir.html) for details about where this directory is on various platforms). That persisted state allows you to freely restart Docuum (or the whole machine) without losing the image usage timestamp data.
+[Docker doesn't record when an image was last used.](https://github.com/moby/moby/issues/4237) ([and neither does Podman](https://github.com/podman-container-tools/podman/issues/27209)) To work around this, Docuum listens for notifications via `system events` to learn when images are used. It maintains a small piece of state in a local data directory (see [this](https://docs.rs/dirs/3.0.2/dirs/fn.data_local_dir.html) for details about where this directory is on various platforms). That persisted state allows you to freely restart Docuum (or the whole machine) without losing the image usage timestamp data.
 
-When Docuum first starts and subsequently whenever a new Docker event comes in, LRU eviction is performed until the total disk usage due to Docker images is below the given threshold. This design has a few advantages over evicting images based on a fixed [time to live](https://en.wikipedia.org/wiki/Time_to_live) (TTL), which is what various other tools in the Docker ecosystem do:
+When Docuum first starts and subsequently whenever a new system event comes in, LRU eviction is performed until the total disk usage due to images is below the given threshold. This design has a few advantages over evicting images based on a fixed [time to live](https://en.wikipedia.org/wiki/Time_to_live) (TTL), which is what various other tools in the Docker ecosystem do:
 
 1. There is no need to configure and tune an interval to run on. Docuum evicts images immediately whenever the disk usage exceeds the threshold without waiting for any timers.
 2. Docuum uses no CPU resources when there is no Docker activity. You can run it on your laptop without worrying about draining your battery.
 3. In order to prevent your disk from filling up, it's more straightforward to set a threshold based on disk usage rather than guessing an appropriate maximum image age.
 
-Docuum also respects the parent-child relationships between images. In particular, it will delete children of a parent before deleting the parent (even if the children were used more recently than the parent), because Docker doesn't allow images with children to be deleted.
+Docuum also respects Docker's parent-child relationships between images (Podman treats them as separate image so they don't need to be treated as dependent on each other). In particular, it will delete children of a parent before deleting the parent (even if the children were used more recently than the parent), because Docker doesn't allow images with children to be deleted.
 
 ## Usage
 
@@ -32,7 +32,7 @@ docuum --threshold '10 GB'
 
 Docuum will then start listening for Docker events. You can use `Ctrl`+`C` to stop it.
 
-You probably want to run Docuum as a [daemon](https://en.wikipedia.org/wiki/Daemon_\(computing\)), e.g., with [launchd](https://www.launchd.info/), [systemd](https://www.freedesktop.org/wiki/Software/systemd/), etc. See the [Configuring your operating system to run the binary as a daemon](#configuring-your-operating-system-to-run-the-binary-as-a-daemon) section below for instructions.
+You probably want to run Docuum as a [daemon](<https://en.wikipedia.org/wiki/Daemon_(computing)>), e.g., with [launchd](https://www.launchd.info/), [systemd](https://www.freedesktop.org/wiki/Software/systemd/), etc. See the [Configuring your operating system to run the binary as a daemon](#configuring-your-operating-system-to-run-the-binary-as-a-daemon) section below for instructions.
 
 Here are the supported command-line options:
 
@@ -60,6 +60,12 @@ The `--min-age` flag accepts [Jiff's friendly duration format](https://docs.rs/j
 
 You can change the log verbosity by setting an environment variable named `LOG_LEVEL` to one of `trace`, `debug`, `info`, `warning`, or `error`. The default is `debug`.
 
+### Using A Custom Engine
+
+Docuum supports using both Docker-compatible and Podman-compatible container runtimes. The `--engine` argument decides what compatibility mode to expect, and `--cmd` to supply a command prefix, for example `docuum --engine podman --cmd 'sudo podman'` if you intend to manage the rootful store via `sudo`.
+
+Without `--engine` or `--cmd`, Docuum tries `docker --version` first and falls back to `podman --version` if needed to automatically figure out the installed engine.
+
 ## Docker's build cache
 
 Old versions of Docker would create an intermediate image for each step in your `Dockerfile`, and Docuum would happily vacuum them when needed. Since the introduction of [BuildKit](https://docs.docker.com/build/buildkit/), Docker no longer produces those intermediate images, and a separate "build cache" is used instead. BuildKit has its own [garbage collector](https://docs.docker.com/build/cache/garbage-collection/) for its build cache with a default threshold of 10% of the total disk capacity.
@@ -85,7 +91,7 @@ curl https://raw.githubusercontent.com/stepchowfun/docuum/main/install.sh -LSfs 
 
 The same command can be used again to update to the latest version.
 
-If you prefer not to use this installation method, you can download the binary from the [latest release](https://github.com/stepchowfun/docuum/releases/latest), make it executable (e.g., with `chmod`), and place it in some directory in your [`PATH`](https://en.wikipedia.org/wiki/PATH_\(variable\)) (e.g., `/usr/local/bin`).
+If you prefer not to use this installation method, you can download the binary from the [latest release](https://github.com/stepchowfun/docuum/releases/latest), make it executable (e.g., with `chmod`), and place it in some directory in your [`PATH`](<https://en.wikipedia.org/wiki/PATH_(variable)>) (e.g., `/usr/local/bin`).
 
 #### Installation on Windows
 
@@ -184,7 +190,3 @@ nssm start Docuum
 ```
 
 If you configured a path for the log file in the `I/O` tab of the installation window, you can view those logs with `Get-Content -Wait docuum.log` (adjusting the file path as needed).
-
-## Requirements
-
-- Docuum requires [Docker Engine](https://www.docker.com/products/container-runtime) 17.03.0 or later.
