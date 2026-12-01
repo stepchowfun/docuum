@@ -29,9 +29,8 @@ use sysinfo::{Disk, Disks};
 // maximum number of container IDs to query at once.
 const CONTAINER_IDS_CHUNK_SIZE: usize = 100;
 
-// How long a cached image ID remains valid. Image events also invalidate the cache, so this only
-// bounds staleness for changes that Docker doesn't report as events. It should exceed common
-// healthcheck intervals, since each healthcheck produces several container events.
+// Expire cached container image IDs if the event stream misses a container removal. This exceeds
+// common healthcheck intervals so several checks can reuse a lookup.
 const IMAGE_ID_CACHE_TTL: Duration = Duration::from_mins(5);
 
 // Last-used timestamps are only updated once they're at least this old, which bounds how often the
@@ -536,7 +535,8 @@ impl Engine for Docker {
 
         info!("Listening for Docker events\u{2026}");
 
-        Ok(Box::new(reader.lines().filter_map(|line_result| {
+        let mut container_images = ImageIdCache::new();
+        Ok(Box::new(reader.lines().filter_map(move |line_result| {
             let line = match line_result {
                 Ok(line) => line,
                 Err(error) => return Some(Err(error)),
@@ -551,10 +551,24 @@ impl Engine for Docker {
                         return None;
                     }
                     let image_id = if event.r#type == "container" {
-                        match self.container_image_id(
-                            &event.actor.id,
-                            event.actor.attributes.image.as_deref(),
-                        ) {
+                        let result =
+                            container_images.get(&event.actor.id, Instant::now(), |container_id| {
+                                self.container_image_id(container_id, None)
+                            });
+                        if event.action == "destroy" {
+                            container_images.remove(&event.actor.id);
+                        }
+
+                        match result.or_else(|error| {
+                            let image = event
+                                .actor
+                                .attributes
+                                .image
+                                .as_deref()
+                                .filter(|image| !image.is_empty())
+                                .ok_or(error)?;
+                            self.image_id(image)
+                        }) {
                             Ok(id) => id,
                             Err(error) => {
                                 debug!("Skipping event for container {}. {error}", event.actor.id);
@@ -562,6 +576,9 @@ impl Engine for Docker {
                             }
                         }
                     } else if matches!(event.action.as_str(), "untag" | "delete") {
+                        if event.action == "delete" {
+                            container_images.clear();
+                        }
                         event.actor.id.clone()
                     } else {
                         let image_name = event.actor.id.as_str();
@@ -572,6 +589,7 @@ impl Engine for Docker {
                                     "Rescanning after Docker {} event for {image_name}. {error}",
                                     event.action
                                 );
+                                container_images.clear();
                                 return Some(Ok(Event::RescanImages));
                             }
                         }
@@ -582,7 +600,6 @@ impl Engine for Docker {
                     Some(Ok(Event::Image(ImageEvent {
                         r#type: event.r#type,
                         action: event.action,
-                        actor: event.actor,
                         id: image_id,
                     })))
                 }
@@ -805,10 +822,6 @@ impl Podman {
             Ok(false) => Some(Event::Image(ImageEvent {
                 r#type: String::from("image"),
                 action: String::from("delete"),
-                actor: DockerEventActor {
-                    id: id.clone(),
-                    attributes: DockerEventActorAttributes { image: None },
-                },
                 id,
             })),
             Ok(true) => None,
@@ -866,12 +879,6 @@ impl Podman {
                                 Some(Event::Image(ImageEvent {
                                     r#type: event.r#type,
                                     action: event.status,
-                                    actor: DockerEventActor {
-                                        id: event.name.clone(),
-                                        attributes: DockerEventActorAttributes {
-                                            image: Some(event.name),
-                                        },
-                                    },
                                     id: image_id,
                                 }))
                             }
@@ -905,13 +912,7 @@ impl Podman {
                             Some(Event::Image(ImageEvent {
                                 r#type: event.r#type,
                                 action: action,
-                                actor: DockerEventActor {
-                                    id: id.clone(),
-                                    attributes: DockerEventActorAttributes {
-                                        image: Some(id.clone()),
-                                    },
-                                },
-                                id: id.clone(),
+                                id,
                             }))
                         }
                         Err(error) => {
@@ -935,12 +936,6 @@ impl Podman {
                             Some(Event::Image(ImageEvent {
                                 r#type: event.r#type,
                                 action: String::from("create"),
-                                actor: DockerEventActor {
-                                    id: image_id.clone(),
-                                    attributes: DockerEventActorAttributes {
-                                        image: Some(image_id.clone()),
-                                    },
-                                },
                                 id: image_id,
                             }))
                         }
@@ -1006,9 +1001,6 @@ pub struct PodmanImageEvent {
 
     #[serde(rename = "ID")]
     id: String,
-
-    #[serde(rename = "Name")]
-    name: String,
 }
 
 #[derive(Deserialize, Serialize, Debug)]
@@ -1047,8 +1039,6 @@ pub struct ImageEvent {
     r#type: String,
 
     action: String,
-
-    actor: DockerEventActor,
 
     id: String,
 }
@@ -1094,9 +1084,9 @@ struct ImageNode {
     ancestors: usize, // 0 for images with no parent or missing parent
 }
 
-// A cache from image references to image IDs, which avoids querying Docker for every event
+// A cache of exact image IDs for Docker containers
 struct ImageIdCache {
-    // Map from image reference to image ID and the time at which it was resolved
+    // Map from container ID to image ID and the time at which it was resolved
     entries: HashMap<String, (String, Instant)>,
 }
 
@@ -1111,18 +1101,18 @@ impl ImageIdCache {
     // Return the ID of an image, using `resolve` to compute it if it isn't cached or is stale.
     fn get(
         &mut self,
-        image: &str,
+        container_id: &str,
         now: Instant,
         resolve: impl FnOnce(&str) -> io::Result<String>,
     ) -> io::Result<String> {
         // Use the cached ID if it's fresh enough.
-        if let Some((image_id, resolved_at)) = self.entries.get(image)
+        if let Some((image_id, resolved_at)) = self.entries.get(container_id)
             && now.duration_since(*resolved_at) < IMAGE_ID_CACHE_TTL
         {
             trace!(
-                "Using cached ID {} for image {}.",
+                "Using cached ID {} for container {}.",
                 image_id.code_str(),
-                image.code_str(),
+                container_id.code_str(),
             );
             return Ok(image_id.clone());
         }
@@ -1132,10 +1122,14 @@ impl ImageIdCache {
             .retain(|_, (_, resolved_at)| now.duration_since(*resolved_at) < IMAGE_ID_CACHE_TTL);
 
         // Resolve the ID and remember it.
-        let image_id = resolve(image)?;
+        let image_id = resolve(container_id)?;
         self.entries
-            .insert(image.to_owned(), (image_id.clone(), now));
+            .insert(container_id.to_owned(), (image_id.clone(), now));
         Ok(image_id)
+    }
+
+    fn remove(&mut self, container_id: &str) {
+        self.entries.remove(container_id);
     }
 
     // Forget all cached IDs.
@@ -1578,7 +1572,7 @@ fn vacuum(
 }
 
 // Stream Docker events and vacuum when necessary.
-#[expect(clippy::too_many_lines, clippy::type_complexity)]
+#[expect(clippy::type_complexity)]
 pub fn run(
     settings: &Settings,
     state: &mut State,
@@ -1628,18 +1622,13 @@ pub fn run(
     vacuum_and_save(state, *first_run)?;
     *first_run = false;
 
-    let mut image_id_cache = ImageIdCache::new();
-
     for event in settings.engine.read_events(destructors)? {
         let Event::Image(event) = event? else {
-            image_id_cache.clear();
             vacuum_and_save(state, false)?;
             continue;
         };
 
         if event.r#type == "image" && event.action == "delete" {
-            image_id_cache.clear();
-
             if let Some(image_id) = settings.engine.normalize_image_id(&event.id)
                 && state.images.remove(&image_id).is_some()
             {
@@ -1654,48 +1643,16 @@ pub fn run(
             info!("{:?}", settings.engine.space_usage());
             continue;
         }
-        // Get the ID of the image.
-        let image_reference = if event.r#type == "container" {
-            event.id.clone()
-        } else if event.r#type == "image" {
-            event.actor.id
-        } else {
+        if event.r#type != "container" && event.r#type != "image" {
             trace!("Skipping due to irrelevance.");
             continue;
-        };
-        let image_id_result = if event.r#type == "image" {
-            // Image events can change what references point to, so they invalidate the cache.
-            image_id_cache.clear();
-            //settings.engine.image_id(&image_reference)
-            Ok(event.id)
-        } else {
-            image_id_cache.get(&image_reference, Instant::now(), |_image| {
-                // settings.engine.image_id(image)
-                Ok(event.id)
-            })
-        };
-        let image_id = match image_id_result {
-            Ok(image_id) => image_id,
-            Err(error) => {
-                if event.r#type == "image" && matches!(event.action.as_str(), "delete" | "untag") {
-                    trace!(
-                        "Skipping {} event for {} because the image is already gone: {}",
-                        event.action.code_str(),
-                        image_reference.code_str(),
-                        error.to_string().code_str(),
-                    );
-                    continue;
-                }
-
-                return Err(error);
-            }
-        };
+        }
 
         // Inform the user that we're handling an event.
         debug!("Waking up\u{2026}");
 
         // Update the timestamp for this image.
-        match touch_image(state, &image_id, true, settings.engine.as_ref())? {
+        match touch_image(state, &event.id, true, settings.engine.as_ref())? {
             Touch::New => vacuum_and_save(state, false)?,
             // A removed image can already be back when its removal event is processed.
             _ if event.r#type == "image"
