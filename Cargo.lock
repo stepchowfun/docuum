@@ -250,7 +250,7 @@ dependencies = [
 
 [[package]]
 name = "docuum"
-version = "0.27.3"
+version = "0.27.4"
 dependencies = [
  "byte-unit",
  "clap",
