@@ -569,10 +569,10 @@ impl Engine for Docker {
                             Ok(id) => id,
                             Err(error) => {
                                 debug!(
-                                    "Skipping Docker {} event for {image_name}. {error}",
+                                    "Rescanning after Docker {} event for {image_name}. {error}",
                                     event.action
                                 );
-                                return None;
+                                return Some(Ok(Event::RescanImages));
                             }
                         }
                     };
