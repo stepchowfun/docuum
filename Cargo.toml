@@ -1,6 +1,6 @@
 [package]
 name = "docuum"
-version = "0.27.3"
+version = "0.27.4"
 edition = "2024"
 description = "LRU eviction of Docker images."
 documentation = "https://github.com/stepchowfun/docuum"
