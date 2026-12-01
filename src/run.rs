@@ -38,53 +38,55 @@ const IMAGE_ID_CACHE_TTL: Duration = Duration::from_mins(5);
 // [tag:last_used_granularity].
 const LAST_USED_GRANULARITY: Duration = Duration::from_mins(1);
 
+type Destructor = Box<dyn FnOnce() + Send>;
+type Destructors = Arc<Mutex<Vec<Destructor>>>;
+
 pub fn new_engine(engine: Option<String>, cmd: Option<String>) -> Box<dyn Engine> {
-    match engine {
-        Some(value) => match value.to_lowercase().as_str() {
-            "docker" => Box::new(Docker::new(cmd.unwrap_or(String::from("docker")))),
-            "podman" => Box::new(Podman::new(cmd.unwrap_or(String::from("podman")))),
+    if let Some(value) = engine {
+        match value.to_lowercase().as_str() {
+            "docker" => Box::new(Docker::new(&cmd.unwrap_or(String::from("docker")))),
+            "podman" => Box::new(Podman::new(&cmd.unwrap_or(String::from("podman")))),
             &_ => {
                 println!("Uknown engine type '{value}'");
                 exit(1);
             }
-        },
-        None => {
-            let commands = match cmd {
-                Some(command) => vec![command],
-                None => vec![String::from("docker"), String::from("podman")],
+        }
+    } else {
+        let commands = match cmd {
+            Some(command) => vec![command],
+            None => vec![String::from("docker"), String::from("podman")],
+        };
+
+        for command in commands {
+            let Ok(parts) = shell_words::split(&command) else {
+                continue;
             };
-
-            for command in commands {
-                let Ok(parts) = shell_words::split(&command) else {
-                    continue;
-                };
-                if parts.is_empty() {
-                    continue;
-                }
-
-                let Ok(output) = run_command!(parts, "--version") else {
-                    continue;
-                };
-                if !output.status.success() {
-                    continue;
-                }
-
-                let version = String::from_utf8_lossy(&output.stdout);
-                for line in version.lines().map(str::trim_start) {
-                    if line.starts_with("Docker version ") {
-                        return Box::new(Docker::new(command));
-                    }
-                    if line.starts_with("podman version ") {
-                        return Box::new(Podman::new(command));
-                    }
-                }
+            if parts.is_empty() {
+                continue;
             }
 
-            eprintln!(
-                "Unable to identify a container engine. Specify --engine docker or --engine podman."
-            );
-            exit(1);
+            let Ok(output) = run_command!(parts, "--version") else {
+                continue;
+            };
+            if !output.status.success() {
+                continue;
+            }
+
+            let version = String::from_utf8_lossy(&output.stdout);
+            for line in version.lines().map(str::trim_start) {
+                if line.starts_with("Docker version ") {
+                    return Box::new(Docker::new(&command));
+                }
+                if line.starts_with("podman version ") {
+                    return Box::new(Podman::new(&command));
+                }
+            }
         }
+
+        eprintln!(
+            "Unable to identify a container engine. Specify --engine docker or --engine podman."
+        );
+        exit(1);
     }
 }
 
@@ -102,10 +104,7 @@ pub trait Engine {
     fn get_root(&self) -> String;
     fn parent_id(&self, state: &State, image_id: &str) -> io::Result<Option<String>>;
     fn delete_image(&self, image: &str, image_record: &ImageRecord) -> io::Result<()>;
-    fn read_events(
-        &self,
-        destructors: &Arc<Mutex<Vec<Box<dyn FnOnce() + Send>>>>,
-    ) -> io::Result<EventStream<'_>>;
+    fn read_events(&self, destructors: &Destructors) -> io::Result<EventStream<'_>>;
     // Ask Docker for the ID of an image.
     fn image_id(&self, image: &str) -> io::Result<String> {
         // Query Docker for the image ID.
@@ -187,7 +186,7 @@ pub trait Engine {
                     .normalize_image_id(id)
                     .ok_or_else(|| Error::new(ErrorKind::InvalidData, "Invalid image ID"))?;
 
-                match image_records.entry(normal_id.to_owned()) {
+                match image_records.entry(normal_id.clone()) {
                     Entry::Occupied(mut entry) => {
                         (entry.get_mut()).repository_tags.push(repository_tag);
                     }
@@ -394,17 +393,17 @@ pub struct Podman {
 }
 
 impl Docker {
-    pub fn new(cmd: String) -> Docker {
+    pub fn new(cmd: &str) -> Docker {
         Docker {
-            cmd: shell_words::split(&cmd.to_string()).unwrap_or(vec![String::from("docker")]),
+            cmd: shell_words::split(cmd).unwrap_or(vec![String::from("docker")]),
         }
     }
 }
 
 impl Podman {
-    pub fn new(cmd: String) -> Podman {
+    pub fn new(cmd: &str) -> Podman {
         Podman {
-            cmd: shell_words::split(&cmd.to_string()).unwrap_or(vec![String::from("podman")]),
+            cmd: shell_words::split(cmd).unwrap_or(vec![String::from("podman")]),
         }
     }
 }
@@ -426,7 +425,7 @@ impl Engine for Docker {
     }
 
     fn get_cmd(&self) -> &Vec<String> {
-        return &self.cmd;
+        &self.cmd
     }
 
     fn get_root(&self) -> String {
@@ -627,7 +626,7 @@ impl Engine for Podman {
         ]
     }
     fn get_cmd(&self) -> &Vec<String> {
-        return &self.cmd;
+        &self.cmd
     }
     fn get_root(&self) -> String {
         String::from("{{.Store.GraphRoot}}")
@@ -635,7 +634,7 @@ impl Engine for Podman {
     // Get the ID of the parent of an image (if the parent exists), querying Docker if necessary.
     fn parent_id(&self, _state: &State, _image_id: &str) -> io::Result<Option<String>> {
         // no need for parent shit in podman
-        return Ok(None);
+        Ok(None)
         // // If we already know the parent, just return it.
         // if let Some(image) = state.images.get(image_id) {
         //     return Ok(image.parent_id.clone());
@@ -690,7 +689,7 @@ impl Engine for Podman {
 
     // Delete a Docker image.
     fn delete_image(&self, image: &str, image_record: &ImageRecord) -> io::Result<()> {
-        error!("image record {:#?}", image_record);
+        error!("image record {image_record:#?}");
         info!("Deleting image {}\u{2026}", image.code_str());
 
         let mut removed_tags = Vec::new();
@@ -842,21 +841,9 @@ impl Podman {
                 Err(error) => return Some(Err(error)),
             };
 
-            debug!("Incoming event: {}", line.code_str());
-
             trace!("Incoming event: {}", line.code_str());
 
-            #[derive(Deserialize, Serialize, Debug)]
-            struct Status {
-                #[serde(rename = "Type")]
-                r#type: String,
-                #[serde(rename = "Status")]
-                status: String,
-                #[serde(rename = "ID")]
-                id: Option<String>,
-            }
-
-            let event = match serde_json::from_str::<Status>(&line) {
+            let event = match serde_json::from_str::<PodmanStatus>(&line) {
                 Ok(status) => match status.status.as_str() {
                     // A commit reports the source container. Rescan to find the new image.
                     "commit" if status.r#type == "container" => Some(Event::RescanImages),
@@ -874,7 +861,6 @@ impl Podman {
                                     return None;
                                 };
 
-                                debug!("Parsed as: {}", format!("{event:?}").code_str());
                                 trace!("Parsed as: {}", format!("{event:?}").code_str());
                                 Some(Event::Image(ImageEvent {
                                     r#type: event.r#type,
@@ -883,7 +869,6 @@ impl Podman {
                                 }))
                             }
                             Err(error) => {
-                                debug!("Skipping due to: {error}");
                                 trace!("Skipping due to: {error}");
                                 None
                             }
@@ -894,7 +879,6 @@ impl Podman {
                             if event.r#type != "container" {
                                 return None;
                             }
-                            debug!("Parsed as: {}", format!("{event:?}").code_str());
                             trace!("Parsed as: {}", format!("{event:?}").code_str());
                             let id = match self
                                 .container_image_id(&event.id, event.image.as_deref())
@@ -906,17 +890,16 @@ impl Podman {
                                 }
                             };
                             let mut action = event.status;
-                            if action == String::from("died") {
+                            if action == "died" {
                                 action = String::from("die");
                             }
                             Some(Event::Image(ImageEvent {
                                 r#type: event.r#type,
-                                action: action,
+                                action,
                                 id,
                             }))
                         }
                         Err(error) => {
-                            debug!("Skipping due to: {error}");
                             trace!("Skipping due to: {error}");
                             None
                         }
@@ -931,7 +914,6 @@ impl Podman {
                                 return None;
                             };
 
-                            debug!("Parsed as: {}", format!("{event:?}").code_str());
                             trace!("Parsed as: {}", format!("{event:?}").code_str());
                             Some(Event::Image(ImageEvent {
                                 r#type: event.r#type,
@@ -940,7 +922,6 @@ impl Podman {
                             }))
                         }
                         Err(error) => {
-                            debug!("Skipping due to: {error}");
                             trace!("Skipping due to: {error}");
                             None
                         }
@@ -951,7 +932,6 @@ impl Podman {
                     }
                 },
                 Err(error) => {
-                    debug!("Skipping due to: {error}");
                     trace!("Skipping due to: {error}");
                     None
                 }
@@ -1016,6 +996,16 @@ pub struct PodmanContainerEvent {
 
     #[serde(rename = "Image")]
     image: Option<String>,
+}
+
+#[derive(Deserialize, Serialize, Debug)]
+struct PodmanStatus {
+    #[serde(rename = "Type")]
+    r#type: String,
+    #[serde(rename = "Status")]
+    status: String,
+    #[serde(rename = "ID")]
+    id: Option<String>,
 }
 
 // A Docker event (a line of output from `docker system events --format '{{json .}}'`)
@@ -1205,7 +1195,7 @@ fn touch_image(
 ) -> io::Result<Touch> {
     let image_id = engine
         .normalize_image_id(image_id)
-        .expect(format!("could not normalize id {}", image_id).as_str());
+        .unwrap_or_else(|| panic!("could not normalize id {image_id}"));
     // Get the current timestamp.
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1244,7 +1234,7 @@ fn touch_image(
 
     // Store the image metadata in the state.
     let previous = state.images.insert(
-        image_id.to_owned(),
+        image_id.clone(),
         state::Image {
             parent_id: engine.parent_id(state, image_id.as_str())?,
             last_used_since_epoch: now,
@@ -1694,7 +1684,7 @@ mod tests {
 
     #[test]
     fn podman_container_commit_requests_an_image_rescan() {
-        let podman = Podman::new(String::from("podman"));
+        let podman = Podman::new(&String::from("podman"));
         let commit = br#"{"Type":"container","Status":"commit","ID":"source-container"}"#;
         assert!(matches!(
             podman.parse_events(commit.as_slice()).next(),
@@ -1707,7 +1697,7 @@ mod tests {
 
     #[test]
     fn podman_event_stream_propagates_read_errors() {
-        let podman = Podman::new(String::from("podman"));
+        let podman = Podman::new(&String::from("podman"));
         let input: &[u8] = b"malformed JSON\n\xff\n";
         assert!(matches!(
             podman.parse_events(input).next(),
@@ -1717,7 +1707,7 @@ mod tests {
 
     #[test]
     fn podman_image_events_skip_invalid_ids() {
-        let podman = Podman::new(String::from("podman"));
+        let podman = Podman::new(&String::from("podman"));
         let malformed_id = "z".repeat(64);
         let valid_id = "A".repeat(64);
         let input = ["", &malformed_id, &valid_id]
