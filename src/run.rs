@@ -709,15 +709,6 @@ impl Engine for Podman {
             return Err(error);
         }
 
-        let space = self.space_usage()?;
-        info!(
-            "Docker images are currently using {}",
-            space
-                .get_appropriate_unit(UnitType::Decimal)
-                .to_string()
-                .code_str(),
-        );
-
         Ok(())
     }
 
