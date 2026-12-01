@@ -1491,24 +1491,22 @@ fn vacuum(
     // If the `--min-age` argument is provided, we need to filter out images
     // which are newer than the provided duration.
     if let Some(duration) = min_age {
-        match (SystemTime::now() - duration).duration_since(UNIX_EPOCH) {
-            Ok(time_stamp) => {
-                sorted_image_nodes.retain(|(image_id, image_node)| {
-                    if image_node.last_used_since_epoch > time_stamp {
-                        debug!(
-                            "Ignored image {} due to the {} flag.",
-                            image_id.code_str(),
-                            "--min-age".code_str(),
-                        );
-
-                        return false;
-                    }
-
-                    true
-                });
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(io::Error::other)?;
+        sorted_image_nodes.retain(|(image_id, image_node)| {
+            let old_enough = now
+                .checked_sub(image_node.last_used_since_epoch)
+                .is_some_and(|age| age >= duration);
+            if !old_enough {
+                debug!(
+                    "Ignored image {} due to the {} flag.",
+                    image_id.code_str(),
+                    "--min-age".code_str(),
+                );
             }
-            Err(e) => return Err(io::Error::new(io::ErrorKind::InvalidInput, e)),
-        }
+            old_enough
+        });
     }
 
     // Check if we're over the threshold.
