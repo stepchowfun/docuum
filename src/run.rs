@@ -86,15 +86,10 @@ pub fn new_engine(engine: Option<String>, cmd: Option<String>) -> Box<dyn Engine
         }
 
         eprintln!(
-            "Unable to identify a container engine. Specify --engine docker or --engine podman."
+            "Unable to identify a container engine. Specify --engine docker or --engine podman.",
         );
         exit(1);
     }
-}
-
-#[allow(dead_code)]
-pub fn default_engine() -> Box<dyn Engine> {
-    new_engine(None, None)
 }
 
 pub type EventStream<'a> = Box<dyn Iterator<Item = io::Result<Event>> + 'a>;
@@ -104,6 +99,7 @@ pub trait Engine {
     fn get_uninspectable_container_statuses(&self) -> &'static [&'static str];
     fn get_container_statuses(&self) -> &'static [&'static str];
     fn get_cmd(&self) -> &Vec<String>;
+    #[cfg(target_os = "linux")]
     fn get_root(&self) -> String;
     fn parent_id(&self, state: &State, image_id: &str) -> io::Result<Option<String>>;
     fn delete_image(&self, image: &str, image_record: &ImageRecord) -> io::Result<()>;
@@ -445,6 +441,7 @@ impl Engine for Docker {
         &self.cmd
     }
 
+    #[cfg(target_os = "linux")]
     fn get_root(&self) -> String {
         String::from("{{.DockerRootDir}}")
     }
@@ -526,10 +523,10 @@ impl Engine for Docker {
         let mut child = self
             .engine_command(&["system", "events", "--format", "{{json .}}"])?
             .stderr(Stdio::inherit())
-            .stdout(Stdio::piped())
+            .stdout(Stdio::piped()) // [tag:docker_events_stdout]
             .spawn()?;
 
-        // Buffer the data as we read it line-by-line. The `unwrap` is safe due to [ref:stdout].
+        // Read JSON lines from the listener's piped stdout [ref:docker_events_stdout].
         let reader = BufReader::new(
             child
                 .stdout
@@ -537,8 +534,7 @@ impl Engine for Docker {
                 .expect("Failed to read docker event listener's stdout"),
         );
 
-        // When this run is done (e.g., due to an error) or when a termination signal is received, kill
-        // the child process.
+        // Stop the child process when this run ends or a termination signal arrives.
         destructors.lock().unwrap().push(Box::new(move || {
             if let Err(error) = child.kill() {
                 error!("{error}");
@@ -603,7 +599,7 @@ impl Engine for Docker {
                             Err(error) => {
                                 debug!(
                                     "Rescanning after Docker {} event for {image_name}. {error}",
-                                    event.action
+                                    event.action,
                                 );
                                 container_images.clear();
                                 return Some(Ok(Event::RescanImages));
@@ -645,6 +641,8 @@ impl Engine for Podman {
     fn get_cmd(&self) -> &Vec<String> {
         &self.cmd
     }
+
+    #[cfg(target_os = "linux")]
     fn get_root(&self) -> String {
         String::from("{{.Store.GraphRoot}}")
     }
@@ -706,14 +704,13 @@ impl Engine for Podman {
         &self,
         destructors: &Arc<Mutex<Vec<Box<dyn FnOnce() + Send>>>>,
     ) -> io::Result<EventStream<'_>> {
-        // Buffer the data as we read it line-by-line. The `unwrap` is safe due to [ref:stdout].
         let mut child = self
             .engine_command(&["system", "events", "--format", "{{json .}}"])?
             .stderr(Stdio::inherit())
-            .stdout(Stdio::piped())
+            .stdout(Stdio::piped()) // [tag:podman_events_stdout]
             .spawn()?;
 
-        // Read JSON lines from the listener's piped stdout
+        // Read JSON lines from the listener's piped stdout [ref:podman_events_stdout].
         let reader = BufReader::new(
             child
                 .stdout
@@ -721,8 +718,7 @@ impl Engine for Podman {
                 .expect("Failed to read podman event listener"),
         );
 
-        // When this run is done (e.g., due to an error) or when a termination signal is received, kill
-        // the child process.
+        // Stop the child process when this run ends or a termination signal arrives.
         destructors.lock().unwrap().push(Box::new(move || {
             if let Err(error) = child.kill() {
                 error!("{error}");
@@ -791,7 +787,7 @@ impl Podman {
                 }
                 Ok(output) => warn!(
                     "Unable to restore tag {tag} on image {image} ({}).",
-                    output.status
+                    output.status,
                 ),
                 Err(error) => warn!("Unable to restore tag {tag} on image {image}. {error}"),
             }
@@ -844,7 +840,8 @@ impl Podman {
                                 let Some(image_id) = self.normalize_image_id(&event.id) else {
                                     debug!(
                                         "Skipping Podman {} event with invalid image ID {:?}",
-                                        event.status, event.id
+                                        event.status,
+                                        event.id,
                                     );
                                     return None;
                                 };
@@ -899,7 +896,7 @@ impl Podman {
                             let Some(image_id) = self.normalize_image_id(&event.name) else {
                                 debug!(
                                     "Skipping Podman build event with invalid image ID {:?}",
-                                    event.name
+                                    event.name,
                                 );
                                 return None;
                             };
@@ -1658,10 +1655,7 @@ mod tests {
         LAST_USED_GRANULARITY, Podman, RepositoryTag, Touch, construct_polyforest,
         parse_docker_date, touch_image,
     };
-    use crate::{
-        run::default_engine,
-        state::{self, State},
-    };
+    use crate::state::{self, State};
     use std::{
         collections::{HashMap, HashSet},
         ffi::OsStr,
@@ -1710,7 +1704,7 @@ mod tests {
         let commit = br#"{"Type":"container","Status":"commit","ID":"source-container"}"#;
         assert!(matches!(
             podman.parse_events(commit.as_slice()).next(),
-            Some(Ok(Event::RescanImages))
+            Some(Ok(Event::RescanImages)),
         ));
 
         let unrelated = br#"{"Type":"pod","Status":"commit","ID":"other"}"#;
@@ -1721,48 +1715,51 @@ mod tests {
     fn podman_event_stream_propagates_read_errors() {
         let podman = Podman::new(&String::from("podman"));
         let input: &[u8] = b"malformed JSON\n\xff\n";
-        assert!(matches!(
-            podman.parse_events(input).next(),
-            Some(Err(error)) if error.kind() == io::ErrorKind::InvalidData
-        ));
+        let Some(Err(error)) = podman.parse_events(input).next() else {
+            panic!("Expected a read error for the invalid UTF-8 line.");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]
-    fn podman_image_events_skip_invalid_ids() {
+    fn podman_image_events_skip_invalid_ids() -> serde_json::Result<()> {
         let podman = Podman::new(&String::from("podman"));
         let malformed_id = "z".repeat(64);
         let valid_id = "A".repeat(64);
         let input = ["", &malformed_id, &valid_id]
             .into_iter()
             .map(|id| {
-                serde_json::json!({
-                    "Type": "image",
-                    "Status": "pull",
-                    "ID": id,
-                    "Name": "localhost/docuum-test:latest"
-                })
-                .to_string()
+                serde_json::to_string(&HashMap::from([
+                    ("Type", "image"),
+                    ("Status", "pull"),
+                    ("ID", id),
+                    ("Name", "localhost/docuum-test:latest"),
+                ]))
             })
-            .collect::<Vec<_>>()
+            .collect::<serde_json::Result<Vec<_>>>()?
             .join("\n");
         let mut events = podman.parse_events(input.as_bytes());
         let expected_id = format!("sha256:{}", valid_id.to_ascii_lowercase());
-        assert!(matches!(
-            events.next(),
-            Some(Ok(Event::Image(event))) if event.id == expected_id
-        ));
+        let Some(Ok(Event::Image(event))) = events.next() else {
+            panic!("Expected an image event for the valid ID.");
+        };
+        assert_eq!(event.id, expected_id);
         assert!(events.next().is_none());
+
+        Ok(())
     }
 
     #[test]
     fn uninspectable_container_statuses_are_container_statuses() {
-        let engine = default_engine();
-        assert!(
-            engine
-                .get_uninspectable_container_statuses()
-                .iter()
-                .all(|status| engine.get_container_statuses().contains(status)),
-        );
+        let backends: [&dyn Engine; 2] = [&Docker::new("docker"), &Podman::new("podman")];
+        for engine in backends {
+            assert!(
+                engine
+                    .get_uninspectable_container_statuses()
+                    .iter()
+                    .all(|status| engine.get_container_statuses().contains(status)),
+            );
+        }
     }
 
     // Resolve any image to a fixed ID, for testing `ImageIdCache`.
@@ -1860,11 +1857,11 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .map_err(io::Error::other)?;
         let mut state = state_with_image(image_id, last_used);
-        let engine = default_engine();
+        let engine = Docker::new("docker");
 
         assert_eq!(
-            touch_image(&mut state, image_id, false, engine.as_ref())?,
-            Touch::Unchanged
+            touch_image(&mut state, image_id, false, &engine)?,
+            Touch::Unchanged,
         );
         assert_eq!(state.images[image_id].last_used_since_epoch, last_used);
 
@@ -1879,10 +1876,10 @@ mod tests {
             .map_err(io::Error::other)?
             .saturating_sub(LAST_USED_GRANULARITY);
         let mut state = state_with_image(image_id, last_used);
-        let engine = default_engine();
+        let engine = Docker::new("docker");
         assert_eq!(
-            touch_image(&mut state, image_id, false, engine.as_ref())?,
-            Touch::Updated
+            touch_image(&mut state, image_id, false, &engine)?,
+            Touch::Updated,
         );
         assert!(state.images[image_id].last_used_since_epoch > last_used);
 
@@ -1897,11 +1894,11 @@ mod tests {
             .map_err(io::Error::other)?
             + Duration::from_hours(1);
         let mut state = state_with_image(image_id, last_used);
-        let engine = default_engine();
+        let engine = Docker::new("docker");
 
         assert_eq!(
-            touch_image(&mut state, image_id, false, engine.as_ref())?,
-            Touch::Updated
+            touch_image(&mut state, image_id, false, &engine)?,
+            Touch::Updated,
         );
         assert!(state.images[image_id].last_used_since_epoch < last_used);
 

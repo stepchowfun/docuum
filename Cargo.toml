@@ -1,6 +1,6 @@
 [package]
 name = "docuum"
-version = "0.27.4"
+version = "0.27.4-podman"
 edition = "2024"
 description = "LRU eviction of Docker and Podman images."
 documentation = "https://github.com/stepchowfun/docuum"
