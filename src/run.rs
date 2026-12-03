@@ -840,8 +840,7 @@ impl Podman {
                                 let Some(image_id) = self.normalize_image_id(&event.id) else {
                                     debug!(
                                         "Skipping Podman {} event with invalid image ID {:?}",
-                                        event.status,
-                                        event.id,
+                                        event.status, event.id,
                                     );
                                     return None;
                                 };
@@ -865,13 +864,20 @@ impl Podman {
                                 return None;
                             }
                             trace!("Parsed as: {}", format!("{event:?}").code_str());
-                            let id = match self
-                                .container_image_id(&event.id, event.image.as_deref())
-                            {
-                                Ok(id) => id,
-                                Err(error) => {
-                                    debug!("Skipping event for container {}. {error}", event.id);
-                                    return None;
+                            let id = match event.image {
+                                Some(image_id) => image_id,
+                                None => {
+                                    match self.container_image_id(&event.id, event.image.as_deref())
+                                    {
+                                        Ok(id) => id,
+                                        Err(error) => {
+                                            debug!(
+                                                "Skipping event for container {}. {error}",
+                                                event.id
+                                            );
+                                            return None;
+                                        }
+                                    }
                                 }
                             };
                             // Map Podman's `died` to the shared `die` action
