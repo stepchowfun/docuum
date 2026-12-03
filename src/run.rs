@@ -121,6 +121,46 @@ pub trait Engine {
         Ok(command)
     }
 
+    // Log total image size when available, without making it a precondition for deletion.
+    fn log_image_deletion(&self, image: &str) {
+        if !log::log_enabled!(log::Level::Info) {
+            return;
+        }
+
+        match self.image_size(image) {
+            Ok(size) => info!(
+                "Deleting image {} (total size: {})\u{2026}",
+                image.code_str(),
+                size.get_appropriate_unit(UnitType::Decimal),
+            ),
+            Err(error) => {
+                debug!(
+                    "Unable to determine size of image {}: {error}",
+                    image.code_str(),
+                );
+                info!("Deleting image {}\u{2026}", image.code_str());
+            }
+        }
+    }
+
+    fn image_size(&self, image: &str) -> io::Result<Byte> {
+        let output = self
+            .engine_command(&["image", "inspect", "--format", "{{json .Size}}B", image])?
+            .output()?;
+        if !output.status.success() {
+            return Err(io::Error::other(format!(
+                "Image inspection failed ({}): {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim(),
+            )));
+        }
+
+        let size = String::from_utf8(output.stdout)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        Byte::parse_str(size.trim(), true)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+    }
+
     // Ask for the ID of an image.
     fn image_id(&self, image: &str) -> io::Result<String> {
         // Query for the image ID
@@ -368,19 +408,24 @@ pub trait Engine {
                 "{{.Image}}",
                 container_id,
             ])?
-            .stderr(Stdio::inherit())
             .output()?;
 
         if !output.status.success() {
-            // Exit events can outlive an automatically removed container.
-            if let Some(image) = event_image.filter(|image| !image.is_empty()) {
-                return self.image_id(image);
-            }
-
-            return Err(io::Error::other(format!(
-                "Unable to inspect container {container_id} ({}).",
+            let error = format!(
+                "Unable to inspect container {container_id} ({}): {}",
                 output.status,
-            )));
+                String::from_utf8_lossy(&output.stderr).trim(),
+            );
+            // Exit events can outlive an automatically removed container. Don't report the
+            // container inspection failure if the event's image reference resolves instead.
+            if let Some(image) = event_image.filter(|image| !image.is_empty()) {
+                return self.image_id(image).map_err(|fallback_error| {
+                    io::Error::other(format!(
+                        "{error}; image lookup also failed: {fallback_error}",
+                    ))
+                });
+            }
+            return Err(io::Error::other(error));
         }
 
         let id = String::from_utf8(output.stdout)
@@ -496,18 +541,7 @@ impl Engine for Docker {
 
     // Delete a Docker image.
     fn delete_image(&self, image: &str, _: &ImageRecord) -> io::Result<()> {
-        let output = self
-            .engine_command(&["image", "inspect", image, "--format", "{{json .Size}}B"])?
-            .output()?;
-
-        let size_output = String::from_utf8(output.stdout)
-            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-
-        let size = Byte::parse_str(size_output.trim(), true)
-            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?
-            .get_appropriate_unit(UnitType::Decimal);
-
-        info!("Deleting image {} for {size}\u{2026}", image.code_str());
+        self.log_image_deletion(image);
 
         let child = self
             .engine_command(&["image", "rm", "--force", "--no-prune", image])?
@@ -665,18 +699,7 @@ impl Engine for Podman {
     // Untag all but the first listed name before attempting removal without `--force`
     // If an untag or the removal fails, attempt to restore the tags we untagged
     fn delete_image(&self, image: &str, image_record: &ImageRecord) -> io::Result<()> {
-        let output = self
-            .engine_command(&["image", "inspect", image, "--format", "{{json .Size}}B"])?
-            .output()?;
-
-        let size_output = String::from_utf8(output.stdout)
-            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-
-        let size = Byte::parse_str(size_output.trim(), true)
-            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?
-            .get_appropriate_unit(UnitType::Decimal);
-
-        info!("Deleting image {} for {size}\u{2026}", image.code_str());
+        self.log_image_deletion(image);
 
         let mut removed_tags = Vec::new();
         let removal = (|| {
@@ -834,6 +857,38 @@ impl Podman {
         }
     }
 
+    fn container_event(&self, event: PodmanContainerEvent) -> Option<Event> {
+        if event.r#type != "container" {
+            return None;
+        }
+        trace!("Parsed as: {}", format!("{event:?}").code_str());
+
+        // The Image field can be a name rather than an ID. Prefer the container's actual
+        // image ID to resolving a name that may now point to a different image.
+        let image = event.image.as_deref();
+        let id = if let Some(id) = image.and_then(|image| self.normalize_image_id(image)) {
+            id
+        } else {
+            match self.container_image_id(&event.id, image) {
+                Ok(id) => id,
+                Err(error) => {
+                    debug!("Skipping event for container {}. {error}", event.id);
+                    return None;
+                }
+            }
+        };
+        let action = if event.status == "died" {
+            String::from("die")
+        } else {
+            event.status
+        };
+        Some(Event::Image(ImageEvent {
+            r#type: event.r#type,
+            action,
+            id,
+        }))
+    }
+
     // Translate supported Podman events into the shared event format
     // Skip malformed or unrelated records, but forward read errors so the caller retries
     fn parse_events<'a>(
@@ -859,10 +914,8 @@ impl Podman {
                         match serde_json::from_str::<PodmanImageEvent>(&line) {
                             Ok(event) => {
                                 let Some(image_id) = self.normalize_image_id(&event.id) else {
-                                    debug!(
-                                        "Skipping Podman {} event with invalid image ID {:?}",
-                                        event.status, event.id,
-                                    );
+                                    let (status, id) = (&event.status, &event.id);
+                                    debug!("Invalid Podman {status} image ID {id:?}");
                                     return None;
                                 };
 
@@ -880,38 +933,7 @@ impl Podman {
                         }
                     }
                     "start" | "died" => match serde_json::from_str::<PodmanContainerEvent>(&line) {
-                        Ok(event) => {
-                            if event.r#type != "container" {
-                                return None;
-                            }
-                            trace!("Parsed as: {}", format!("{event:?}").code_str());
-                            let id = match event.image {
-                                Some(image_id) => image_id,
-                                None => {
-                                    match self.container_image_id(&event.id, event.image.as_deref())
-                                    {
-                                        Ok(id) => id,
-                                        Err(error) => {
-                                            debug!(
-                                                "Skipping event for container {}. {error}",
-                                                event.id
-                                            );
-                                            return None;
-                                        }
-                                    }
-                                }
-                            };
-                            // Map Podman's `died` to the shared `die` action
-                            let mut action = event.status;
-                            if action == "died" {
-                                action = String::from("die");
-                            }
-                            Some(Event::Image(ImageEvent {
-                                r#type: event.r#type,
-                                action,
-                                id,
-                            }))
-                        }
+                        Ok(event) => self.container_event(event),
                         Err(error) => {
                             trace!("Skipping due to: {error}");
                             None
@@ -1746,6 +1768,50 @@ mod tests {
             panic!("Expected a read error for the invalid UTF-8 line.");
         };
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn podman_container_event_uses_valid_image_id_without_inspection() {
+        let podman = Podman::new("");
+        let image = "A".repeat(64);
+        let input = format!(
+            r#"{{"Type":"container","Status":"start","ID":"container","Image":"{image}"}}"#,
+        );
+        let Some(Ok(Event::Image(event))) = podman.parse_events(input.as_bytes()).next() else {
+            panic!("Expected the event's image ID to be used without a lookup.");
+        };
+        assert_eq!(event.id, format!("sha256:{}", image.to_ascii_lowercase()));
+        assert_eq!(event.action, "start");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn podman_container_events_fall_back_to_image_name_after_auto_removal() {
+        let script = r#"
+            case "$1 $2 $5" in
+                'container inspect present') printf '%064d\n' 1 ;;
+                'container inspect auto-removed') printf 'No such container\n' >&2; exit 1 ;;
+                'image inspect docker.io/library/alpine:latest') printf '%064d\n' 2 ;;
+                *) exit 2 ;;
+            esac
+        "#;
+        let podman = Podman::new(&shell_words::join(["sh", "-c", script, "mock-engine"]));
+        let input = br#"{"Type":"container","Status":"start","ID":"present","Image":"docker.io/library/alpine:latest"}
+{"Type":"container","Status":"died","ID":"auto-removed","Image":"docker.io/library/alpine:latest"}"#;
+        let events = podman
+            .parse_events(input.as_slice())
+            .map(|event| match event {
+                Ok(Event::Image(event)) => (event.action, event.id),
+                other => panic!("Expected a container image event, got {other:?}."),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            events,
+            [
+                (String::from("start"), format!("sha256:{:064}", 1_u8)),
+                (String::from("die"), format!("sha256:{:064}", 2_u8)),
+            ],
+        );
     }
 
     #[test]
