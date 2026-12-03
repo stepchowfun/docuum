@@ -496,7 +496,18 @@ impl Engine for Docker {
 
     // Delete a Docker image.
     fn delete_image(&self, image: &str, _: &ImageRecord) -> io::Result<()> {
-        info!("Deleting image {}\u{2026}", image.code_str());
+        let output = self
+            .engine_command(&["image", "inspect", image, "--format", "{{json .Size}}B"])?
+            .output()?;
+
+        let size_output = String::from_utf8(output.stdout)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+
+        let size = Byte::parse_str(size_output.trim(), true)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?
+            .get_appropriate_unit(UnitType::Decimal);
+
+        info!("Deleting image {} for {size}\u{2026}", image.code_str());
 
         let child = self
             .engine_command(&["image", "rm", "--force", "--no-prune", image])?
@@ -654,8 +665,18 @@ impl Engine for Podman {
     // Untag all but the first listed name before attempting removal without `--force`
     // If an untag or the removal fails, attempt to restore the tags we untagged
     fn delete_image(&self, image: &str, image_record: &ImageRecord) -> io::Result<()> {
-        error!("image record {image_record:#?}");
-        info!("Deleting image {}\u{2026}", image.code_str());
+        let output = self
+            .engine_command(&["image", "inspect", image, "--format", "{{json .Size}}B"])?
+            .output()?;
+
+        let size_output = String::from_utf8(output.stdout)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+
+        let size = Byte::parse_str(size_output.trim(), true)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?
+            .get_appropriate_unit(UnitType::Decimal);
+
+        info!("Deleting image {} for {size}\u{2026}", image.code_str());
 
         let mut removed_tags = Vec::new();
         let removal = (|| {
