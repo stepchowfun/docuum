@@ -2,13 +2,14 @@ mod format;
 mod run;
 mod state;
 
-use crate::{format::CodeStr, run::run};
+use crate::{format::CodeStr, run::new_engine};
 use byte_unit::Byte;
 use clap::{ArgAction, Parser};
 use env_logger::{Builder, fmt::style::Effects};
 use jiff::{SpanRelativeTo, ZonedDateTime, fmt::friendly::SpanParser};
 use log::{LevelFilter, debug, error, info, warn};
 use regex::RegexSet;
+use run::{Engine, run};
 use std::{
     env,
     io::{self, IsTerminal, Write},
@@ -111,7 +112,7 @@ struct Cli {
     #[arg(
         short,
         long,
-        help = "Set the maximum amount of space to use for Docker images",
+        help = "Set the maximum amount of space to use for images",
         default_value = DEFAULT_THRESHOLD
     )]
     threshold: String,
@@ -140,6 +141,24 @@ struct Cli {
         help = "Set the minimum age of images to consider for deletion"
     )]
     min_age: Option<String>,
+
+    #[arg(
+        short,
+        long,
+        value_name = "ENGINE",
+        help = "Specify an engine to use when interacting with the image store. \
+                When unspecified, Docuum will attempt to figure out which one is installed."
+    )]
+    engine: Option<String>,
+
+    #[arg(
+        short,
+        long,
+        value_name = "CMD",
+        help = "Specify a custom command to use when interacting with the image store \
+                (i.e. using `sudo podman` rather than `podman`)"
+    )]
+    cmd: Option<String>,
 }
 
 // This struct represents the parsed command-line arguments.
@@ -148,6 +167,7 @@ pub struct Settings {
     keep: Option<RegexSet>,
     min_age: Option<Duration>,
     threshold: Threshold,
+    engine: Box<dyn Engine>,
 }
 
 // Set up the logger.
@@ -191,6 +211,12 @@ fn settings() -> io::Result<Settings> {
 
     // Determine how many images to delete at once.
     let deletion_chunk_size = cli.deletion_chunk_size;
+    if deletion_chunk_size == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--deletion-chunk-size must be at least 1",
+        ));
+    }
 
     // Determine what images need to be preserved at all costs.
     let keep = if cli.keep.is_empty() {
@@ -217,11 +243,30 @@ fn settings() -> io::Result<Settings> {
     // Read the threshold.
     let threshold = Threshold::from_str(&cli.threshold)?;
 
+    if let Some(command) = cli.cmd.as_deref() {
+        let parts = shell_words::split(command).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Invalid --cmd. {error}"),
+            )
+        })?;
+
+        if parts.first().is_none_or(String::is_empty) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--cmd must include an executable",
+            ));
+        }
+    }
+
+    let engine = new_engine(cli.engine.clone(), cli.cmd.clone());
+
     Ok(Settings {
         deletion_chunk_size,
         keep,
         min_age,
         threshold,
+        engine,
     })
 }
 
@@ -283,7 +328,7 @@ fn main() {
         |state| (state, false),
     );
 
-    // Stream Docker events and vacuum when necessary. Restart if an error occurs.
+    // Stream Docker or Podman events and vacuum when necessary. Restart if an error occurs.
     loop {
         // This will run until an error occurs (it never returns `Ok`).
         if let Err(error) = run(&settings, &mut state, &mut first_run, &destructors) {

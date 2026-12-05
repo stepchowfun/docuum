@@ -1,8 +1,8 @@
 [package]
 name = "docuum"
-version = "0.27.4"
+version = "0.27.4-podman"
 edition = "2024"
-description = "LRU eviction of Docker images."
+description = "LRU eviction of Docker and Podman images."
 documentation = "https://github.com/stepchowfun/docuum"
 readme = "README.md"
 repository = "https://github.com/stepchowfun/docuum"
@@ -19,6 +19,7 @@ log = "0.4.35"
 regex = { version = "1.13.2", default-features = false, features = ["std", "unicode-perl"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+shell-words = "1.1.1"
 tempfile = "3.27.0"
 yaml_serde = "0.10.7"
 
