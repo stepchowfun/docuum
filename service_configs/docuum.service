@@ -7,7 +7,7 @@ StartLimitIntervalSec=0
 [Service]
 Environment='THRESHOLD=10 GB'
 ExecStart=/usr/local/bin/docuum --threshold ${THRESHOLD}
-Restart=on-failure
+Restart=always
 RestartSec=10
 
 [Install]
