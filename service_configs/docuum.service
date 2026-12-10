@@ -2,11 +2,13 @@
 Description=Docuum
 After=docker.service
 Wants=docker.service
+StartLimitIntervalSec=0
 
 [Service]
 Environment='THRESHOLD=10 GB'
 ExecStart=/usr/local/bin/docuum --threshold ${THRESHOLD}
 Restart=on-failure
+RestartSec=10
 
 [Install]
 WantedBy=multi-user.target
