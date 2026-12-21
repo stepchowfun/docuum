@@ -1,0 +1,80 @@
+.TH DOCUUM 1 "December 21, 2026" "Docuum"
+.SH NAME
+docuum \- evict least recently used Docker images
+.SH SYNOPSIS
+.B docuum
+.RI [ OPTIONS ]
+.SH DESCRIPTION
+.B docuum
+listens for Docker events and records when images were last used.
+At startup and after Docker events, it removes eligible images in least
+recently used order when image storage exceeds the configured limit.
+It skips images that are in use by containers and honors image dependencies.
+Docker BuildKit manages its build cache separately.
+.SH OPTIONS
+.TP
+.BR \-t ", " \-\-threshold " " \fISIZE\fR
+Limit storage used by Docker images.
+The default is
+.BR "10 GB" .
+Accepts size strings such as
+.B "10 GB"
+and
+.BR "10 GiB" .
+On Linux, a percentage such as
+.B 50%
+uses a fraction of the total capacity of the filesystem containing Docker's
+data directory.
+.TP
+.BR \-k ", " \-\-keep " " \fIREGEX\fR
+Keep images with a
+.I repository:tag
+that matches the regular expression.
+Repeat this option to keep images matching any of several expressions.
+.TP
+.BR \-d ", " \-\-deletion\-chunk\-size " " \fICOUNT\fR
+Attempt to remove up to
+.I COUNT
+images before checking disk usage again.
+The default is 1.
+.TP
+.BR \-m ", " \-\-min\-age " " \fIDURATION\fR
+Require at least
+.I DURATION
+since an image's recorded last use before considering it for deletion.
+Accepts nonnegative durations such as
+.BR 4d ,
+.BR "1 hour" ,
+or
+.BR "2h 30m" .
+.TP
+.BR \-h ", " \-\-help
+Print help and exit.
+.TP
+.BR \-v ", " \-\-version
+Print the version and exit.
+.SH ENVIRONMENT
+.TP
+.B LOG_LEVEL
+Set log verbosity to
+.BR off ,
+.BR error ,
+.BR warn ,
+.BR info ,
+.BR debug ,
+or
+.BR trace .
+The default is
+.BR debug .
+.SH FILES
+.TP
+.I docuum/state.yml
+Image usage history in the user's local data directory.
+.SH EXAMPLES
+Limit Docker images to 10 GB and protect images used in the last hour.
+.PP
+.B "docuum \-\-threshold '10 GB' \-\-min\-age '1 hour'"
+.SH SEE ALSO
+.BR docker (1)
+.PP
+https://github.com/stepchowfun/docuum

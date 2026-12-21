@@ -304,7 +304,8 @@ jobs:
           'artifacts/docuum-x86_64-apple-darwin' \
           'artifacts/docuum-aarch64-apple-darwin' \
           'artifacts/docuum-x86_64-pc-windows-msvc.exe' \
-          'artifacts/docuum-aarch64-pc-windows-msvc.exe'
+          'artifacts/docuum-aarch64-pc-windows-msvc.exe' \
+          'man/docuum.1'
         echo "Created release v$VERSION_TO_PUBLISH."
     - uses: stepchowfun/toast/.github/actions/toast@main
       with:
