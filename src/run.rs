@@ -573,11 +573,10 @@ fn touch_image(state: &mut State, image_id: &str, verbose: bool) -> io::Result<T
 // Example input: "2017-12-20 16:30:49 -0500 EST".
 fn parse_docker_date(timestamp: &str) -> io::Result<Duration> {
     // Time zone abbreviations like "EST" are ambiguous, so remove it before parsing.
+    let timestamp = timestamp.trim();
     let timestamp_without_timezone_triad = timestamp
-        .trim()
-        .rsplitn(2, ' ')
-        .last()
-        .ok_or_else(|| io::Error::other("Failed to remove timezone string."))?;
+        .rsplit_once(' ')
+        .map_or(timestamp, |(date, _)| date);
 
     // Parse the date and convert it into a duration since the UNIX epoch.
     let duration = Timestamp::strptime("%Y-%m-%d %H:%M:%S %z", timestamp_without_timezone_triad)
